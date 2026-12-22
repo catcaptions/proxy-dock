@@ -52,10 +52,7 @@ pub fn codex_base() -> String {
 }
 
 pub fn serving_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    super::serving_client()
 }
 
 /// Parsed serving credential: OAuth bundle or raw pasted access token.
@@ -396,11 +393,21 @@ pub fn parse_npm_version(body: &serde_json::Value) -> Option<String> {
     Some(version.to_string())
 }
 
+static NPM_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
+fn npm_client() -> reqwest::Client {
+    NPM_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
+
 async fn fetch_npm_version() -> Option<String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .ok()?;
+    let client = npm_client();
     let resp = client
         .get(npm_latest_url())
         .header("Accept", "application/json")

@@ -520,7 +520,7 @@ pub async fn verify_commandcode_key(api_key: &str) -> Result<CommandCodeIdentity
 }
 
 fn client() -> reqwest::Client {
-    reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build().unwrap_or_else(|_| reqwest::Client::new())
+    crate::adapters::control_client()
 }
 
 pub async fn exchange_codex(code: &str, verifier: &str, port: u16) -> Result<StoredCredential, String> {

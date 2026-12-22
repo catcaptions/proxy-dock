@@ -448,12 +448,22 @@ pub async fn fill_missing(pool: &SqlitePool, entries: &[RawEntry]) -> SyncReport
     report
 }
 
-/// Fetch the Models.dev dataset. Heavy (~5 MB); callers fetch once per sync.
-pub async fn fetch_dataset() -> Result<Vec<RawEntry>, String> {
-    let client = reqwest::Client::builder()
+static DATASET_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
+fn dataset_client() -> Result<reqwest::Client, String> {
+    if let Some(cached) = DATASET_CLIENT.get() {
+        return Ok(cached.clone());
+    }
+    let built = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|err| format!("pricing sync client failed: {err}"))?;
+    Ok(DATASET_CLIENT.get_or_init(|| built).clone())
+}
+
+/// Fetch the Models.dev dataset. Heavy (~5 MB); callers fetch once per sync.
+pub async fn fetch_dataset() -> Result<Vec<RawEntry>, String> {
+    let client = dataset_client()?;
     let resp = client
         .get(MODELS_DEV_URL)
         .header("Accept", "application/json")

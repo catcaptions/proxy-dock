@@ -101,7 +101,12 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     resp = await fetch(url, {
       ...init,
-      headers: { Accept: "application/json", "Content-Type": "application/json", ...auth, ...(init?.headers ?? {}) },
+      headers: {
+        Accept: "application/json",
+        ...(init?.body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...auth,
+        ...(init?.headers ?? {}),
+      },
     });
   } catch (err: unknown) {
     if (err instanceof DOMException && err.name === "AbortError") throw err;
@@ -130,8 +135,10 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
 
 /**
  * In-flight GET dedup (plan §3.5): identical `since+group_by` paths share one
- * promise while pending. Aborts are per-caller (the shared fetch keeps its
- * first signal); late joiners that lose the race just ignore AbortError.
+ * promise while pending. Aborts are per-caller (each caller checks its own
+ * signal before updating state); the shared fetch strips `signal` so one
+ * caller aborting (e.g. React StrictMode double-mount) can't reject the
+ * promise for every other joiner.
  */
 const inflightGets = new Map<string, Promise<unknown>>();
 
@@ -139,7 +146,7 @@ export const apiGet = <T,>(path: string, init?: RequestInit): Promise<T> => {
   const key = `GET ${path}`;
   const existing = inflightGets.get(key);
   if (existing) return existing as Promise<T>;
-  const p: Promise<T> = apiRequest<T>(path, init).finally(() => {
+  const p: Promise<T> = apiRequest<T>(path, { ...init, signal: undefined }).finally(() => {
     if (inflightGets.get(key) === p) inflightGets.delete(key);
   });
   inflightGets.set(key, p);
@@ -166,7 +173,7 @@ let gatewayKeyPromise: Promise<string | null> | null = null;
 
 export function resolveGatewayKey(): Promise<string | null> {
   if (gatewayKeyPromise) return gatewayKeyPromise;
-  gatewayKeyPromise = (async () => {
+  const p: Promise<string | null> = (async () => {
     if (isTauriRuntime()) {
       try {
         const { invoke } = await import("@tauri-apps/api/core");
@@ -182,8 +189,14 @@ export function resolveGatewayKey(): Promise<string | null> {
     } catch {
       return null;
     }
-  })();
-  return gatewayKeyPromise;
+  })().then((key) => {
+    // Cache only non-null keys: a transient IPC failure must not latch the
+    // session unauthenticated. Guard against clearing a newer promise.
+    if (key === null && gatewayKeyPromise === p) gatewayKeyPromise = null;
+    return key;
+  });
+  gatewayKeyPromise = p;
+  return p;
 }
 
 /** Drop the cached key so the next call refetches (after rotate/set/401). */

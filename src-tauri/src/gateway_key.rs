@@ -19,6 +19,7 @@ use axum::http::HeaderMap;
 use base64::Engine as _;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::sync::{OnceLock, RwLock};
 
 /// OS vault service (same as provider credentials; this key has no legacy).
 const SERVICE: &str = "ai.proxydock";
@@ -75,13 +76,35 @@ pub fn env_override() -> Option<String> {
     None
 }
 
-/// Effective key: env override first, else the vault slot. `None` when
-/// neither holds a key (fresh machine before first `ensure`).
+/// In-memory cache of the vault key so request-path auth does not hit the
+/// OS keyring syscall on every request. Env override always wins (checked
+/// first in `read_effective`); `None` means "not yet loaded from the vault".
+static KEY_CACHE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+fn key_cache() -> &'static RwLock<Option<String>> {
+    KEY_CACHE.get_or_init(|| RwLock::new(None))
+}
+
+fn cache_get() -> Option<String> {
+    key_cache().read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn cache_set(value: Option<String>) {
+    *key_cache().write().unwrap_or_else(|e| e.into_inner()) = value;
+}
+
+/// Effective key: env override first, else the vault slot (cached in memory).
+/// `None` when neither holds a key (fresh machine before first `ensure`).
 pub fn read_effective() -> Option<String> {
     if let Some(from_env) = env_override() {
         return Some(from_env);
     }
-    vault_get().ok().filter(|s| !s.trim().is_empty())
+    if let Some(cached) = cache_get() {
+        return Some(cached);
+    }
+    let from_vault = vault_get().ok().filter(|s| !s.trim().is_empty())?;
+    cache_set(Some(from_vault.clone()));
+    Some(from_vault)
 }
 
 /// Install default key (user-directed): every fresh install starts with this
@@ -107,6 +130,7 @@ pub fn ensure() -> Result<String, String> {
         return Ok(key);
     }
     vault_set(DEFAULT_KEY)?;
+    cache_set(Some(DEFAULT_KEY.to_string()));
     Ok(DEFAULT_KEY.to_string())
 }
 
@@ -120,7 +144,9 @@ pub fn set_override(secret: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("key must not be empty".to_string());
     }
-    vault_set(&trimmed)
+    vault_set(&trimmed)?;
+    cache_set(Some(trimmed));
+    Ok(())
 }
 
 /// Rotate: fresh random key into the vault slot. Refused while the env
@@ -132,6 +158,7 @@ pub fn rotate() -> Result<String, String> {
     }
     let fresh = generate();
     vault_set(&fresh)?;
+    cache_set(Some(fresh.clone()));
     Ok(fresh)
 }
 
@@ -249,6 +276,16 @@ mod tests {
         // Scheme case is protocol syntax, not secret: accept it.
         assert!(bearer_authorized(&header("bearer s3cret"), Some("s3cret")));
         assert!(bearer_authorized(&header("BEARER s3cret"), Some("s3cret")));
+    }
+
+    #[test]
+    fn key_cache_round_trips_and_clears() {
+        cache_set(Some("cached-secret".to_string()));
+        assert_eq!(cache_get().as_deref(), Some("cached-secret"));
+        cache_set(Some("rotated-secret".to_string()));
+        assert_eq!(cache_get().as_deref(), Some("rotated-secret"));
+        cache_set(None);
+        assert_eq!(cache_get(), None);
     }
 
     #[test]

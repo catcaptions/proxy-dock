@@ -36,10 +36,7 @@ pub struct QuotaResult {
 }
 
 fn client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    crate::adapters::control_client()
 }
 
 fn now_ms() -> i64 {

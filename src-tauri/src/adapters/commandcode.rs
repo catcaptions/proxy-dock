@@ -452,11 +452,22 @@ impl AlphaContext {
     }
 }
 
+/// OpenAI `function.arguments` (string | object | garbage) -> the object the
+/// CLI-style `tool-call` part needs in `input`. Mirrors the approved Python
+/// bridge `_parse_arguments` exactly: only objects survive — a valid-JSON
+/// string that parses to a non-object (`"[]"`, `"null"`, `"123"`) collapses
+/// to `{}`, exactly like missing/empty/unparsable input. Anything else
+/// would emit a non-object `input` that fails upstream `input[N]`
+/// validation (the model-side Responses check that rejects turns with
+/// `Missing required parameter: 'input[N].arguments'`).
 fn parse_args(value: Option<&serde_json::Value>) -> serde_json::Value {
     match value {
         Some(serde_json::Value::Object(_)) => value.cloned().unwrap_or(serde_json::Value::Object(Default::default())),
         Some(serde_json::Value::String(text)) if !text.trim().is_empty() => {
-            serde_json::from_str(text).unwrap_or(serde_json::Value::Object(Default::default()))
+            match serde_json::from_str::<serde_json::Value>(text) {
+                Ok(parsed @ serde_json::Value::Object(_)) => parsed,
+                _ => serde_json::Value::Object(Default::default()),
+            }
         }
         _ => serde_json::Value::Object(Default::default()),
     }
@@ -479,6 +490,30 @@ pub fn openai_messages_to_cc(messages: &serde_json::Value) -> (String, Vec<serde
     }
     let mut system_parts: Vec<String> = Vec::new();
     let mut converted: Vec<serde_json::Value> = Vec::new();
+    // Pre-pass: tool names as the CALLER recorded them on results. A history
+    // call can arrive without any name (both `function.name` and flat `name`
+    // missing) while its paired result still carries one — recover it from
+    // here instead of dropping the call (dropping would prune the paired
+    // result too and blind the model to that step).
+    let mut tool_name_by_result_id: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for m in &items {
+        if m.get("role").and_then(|v| v.as_str()) != Some("tool") {
+            continue;
+        }
+        let id = m
+            .get("tool_call_id")
+            .or_else(|| m.get("toolCallId"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let name = m
+            .get("name")
+            .or_else(|| m.get("tool_name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !id.is_empty() && !name.is_empty() {
+            tool_name_by_result_id.insert(id.to_string(), name.to_string());
+        }
+    }
     for message in &items {
         let role = message.get("role").and_then(|v| v.as_str()).unwrap_or("");
         let content = message.get("content").cloned().unwrap_or(serde_json::Value::Null);
@@ -538,15 +573,29 @@ pub fn openai_messages_to_cc(messages: &serde_json::Value) -> (String, Vec<serde
                 if let Some(calls) = message.get("tool_calls").and_then(|v| v.as_array()) {
                     for call in calls {
                         let func = call.get("function").cloned().unwrap_or(serde_json::Value::Null);
+                        let call_id = call.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        // Repair, never drop: a nameless call fails upstream
+                        // validation and kills the whole turn, but dropping it
+                        // would prune its paired result too. Fall back to the
+                        // name recorded on the paired result, then to the
+                        // ecosystem placeholder (`"unknown"`, same as the CLI
+                        // uses for unmapped tool-result names).
+                        let tool_name = func
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| call.get("name").and_then(|v| v.as_str()))
+                            .map(str::to_string)
+                            .or_else(|| tool_name_by_result_id.get(call_id).cloned())
+                            .unwrap_or_else(|| "unknown".to_string());
                         // Upstream validates `input[N].arguments`: every tool-call
-                        // part carries `arguments` (JSON string, "{}" minimum)
+                        // part carries `arguments` (JSON string, `"{}"` minimum)
                         // alongside the proven flat `input` object.
                         let input = parse_args(func.get("arguments").or_else(|| call.get("arguments")));
                         let args_text = serde_json::to_string(&input).unwrap_or_else(|_| "{}".to_string());
                         parts.push(serde_json::json!({
                             "type": "tool-call",
-                            "toolCallId": call.get("id").and_then(|v| v.as_str()).unwrap_or(""),
-                            "toolName": func.get("name").and_then(|v| v.as_str()).or_else(|| call.get("name").and_then(|v| v.as_str())).unwrap_or(""),
+                            "toolCallId": call_id,
+                            "toolName": tool_name,
                             "input": input,
                             "arguments": args_text,
                         }));
@@ -645,12 +694,15 @@ pub fn openai_tools_to_cc(tools: Option<&serde_json::Value>) -> Vec<serde_json::
         };
         let Some(name) = func.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else { continue };
         // Never emit a bare `{}` schema: missing/non-object/empty parameters
-        // become the valid empty-object schema (mirrors claude.rs).
+        // become the explicit empty-object schema (mirrors claude.rs). The
+        // explicit `properties`/`required` keeps models emitting `"{}"`
+        // instead of argument-less calls that the model-side Responses check
+        // rejects mid-turn (`input[N].arguments`).
         let schema = match func.get("parameters") {
             Some(serde_json::Value::Object(map)) if !map.is_empty() => {
                 serde_json::Value::Object(map.clone())
             }
-            _ => serde_json::json!({"type": "object"}),
+            _ => serde_json::json!({"type": "object", "properties": {}, "required": []}),
         };
         out.push(serde_json::json!({
             "type": "function",
@@ -810,10 +862,7 @@ pub fn alpha_headers(api_key: &str, thread_id: &str, working_dir: &str, client_v
 
 /// Long-lived client for the generate stream (the bridge allows 300s).
 pub fn bridge_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    super::serving_client()
 }
 
 fn truncate(text: &str, max: usize) -> String {
@@ -1569,9 +1618,18 @@ mod tests {
                 {"role": "assistant", "content": "x", "tool_calls": [
                     {"id": "c1", "type": "function", "function": {"name": "gmail_search"}},
                     {"id": "c2", "type": "function", "function": {"name": "get_inbox_id", "arguments": ""}},
+                    {"id": "c3", "type": "function", "function": {"name": "weird", "arguments": "[]"}},
+                    {"id": "c4", "type": "function", "function": {"name": "weird2", "arguments": "null"}},
+                    {"id": "c5", "type": "function", "function": {"arguments": "{}"}},
+                    {"id": "c6", "type": "function", "function": {"name": "ok_obj", "arguments": {"q": "x"}}},
+                    {"id": "c7", "type": "function", "function": {"arguments": "{}"}},
                 ]},
                 {"role": "tool", "tool_call_id": "c1", "content": "r1"},
                 {"role": "tool", "tool_call_id": "c2", "content": "r2"},
+                {"role": "tool", "tool_call_id": "c3", "content": "r3"},
+                {"role": "tool", "tool_call_id": "c4", "content": "r4"},
+                {"role": "tool", "tool_call_id": "c5", "name": "gmail_search", "content": "r5"},
+                {"role": "tool", "tool_call_id": "c6", "content": "r6"},
                 {"role": "user", "content": "go"},
             ],
             "tools": [
@@ -1580,22 +1638,44 @@ mod tests {
             ],
         });
         let payload = build_alpha_payload(&request, &ctx, "t");
-        // Zero-arg tools get the valid empty-object schema, never bare {}.
+        // Zero-arg tools get the explicit empty-object schema, never bare {}.
         for tool in payload["params"]["tools"].as_array().unwrap() {
             assert_eq!(tool["input_schema"]["type"], "object");
+            assert_eq!(tool["input_schema"]["properties"], serde_json::json!({}));
+            assert_eq!(tool["input_schema"]["required"], serde_json::json!([]));
         }
-        // Every history tool-call carries input + non-empty arguments string.
+        // Every history tool-call carries an OBJECT input + non-empty arguments
+        // string. Valid-but-non-object JSON (`"[]"`, `"null"`) collapses to
+        // `{}`; nameless calls are repaired (paired-result name, else
+        // `"unknown"`) so the turn survives with context intact.
+        let mut seen: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
         for msg in payload["params"]["messages"].as_array().unwrap() {
             for part in msg["content"].as_array().cloned().unwrap_or_default() {
                 if part.get("type").and_then(|v| v.as_str()) == Some("tool-call") {
-                    assert!(part.get("input").is_some());
+                    assert!(part.get("input").and_then(|v| v.as_object()).is_some(), "tool-call input not an object: {part}");
                     assert!(
                         part.get("arguments").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false),
                         "tool-call part lacks arguments: {part}"
                     );
+                    assert!(
+                        part.get("toolName").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false),
+                        "tool-call part lacks a name: {part}"
+                    );
+                    seen.insert(part["toolCallId"].as_str().unwrap_or("").to_string(), part.clone());
                 }
             }
         }
+        // c5 (nameless, paired result named gmail_search) is repaired from the
+        // result; c7 (nameless, no result) falls back to "unknown" and is then
+        // pruned as dangling — never sent nameless.
+        assert_eq!(seen["c5"]["toolName"], serde_json::json!("gmail_search"));
+        assert_eq!(seen["c5"]["input"], serde_json::json!({}));
+        assert!(!seen.contains_key("c7"), "unpaired repaired call must prune, not send");
+        for id in ["c1", "c2", "c3", "c4"] {
+            assert_eq!(seen[id]["input"], serde_json::json!({}), "{id} must collapse to empty object");
+            assert_eq!(seen[id]["arguments"], serde_json::json!("{}"), "{id} must carry stringified empty object");
+        }
+        assert_eq!(seen["c6"]["input"], serde_json::json!({"q": "x"}));
     }
 
     #[test]

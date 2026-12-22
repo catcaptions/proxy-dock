@@ -51,6 +51,30 @@ pub struct AppState {
     pub inflight: Arc<Mutex<HashMap<(String, String), Arc<Semaphore>>>>,
 }
 
+/// Held while an inline catalog refresh owns `catalog_refreshing`; dropping
+/// clears the entry even if the refresh errors or the task is cancelled.
+struct CatalogRefreshGuard<'a> {
+    state: &'a AppState,
+    slug: String,
+}
+
+impl Drop for CatalogRefreshGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.state.catalog_refreshing.lock().map(|mut running| running.remove(&self.slug));
+    }
+}
+
+/// Singleflight claim for inline catalog refreshes: `Some(guard)` when this
+/// caller should run the live fetch, `None` when one is already in flight.
+fn claim_catalog_refresh<'a>(state: &'a AppState, slug: &str) -> Option<CatalogRefreshGuard<'a>> {
+    let claimed = state
+        .catalog_refreshing
+        .lock()
+        .map(|mut running| running.insert(slug.to_string()))
+        .unwrap_or(true);
+    claimed.then(|| CatalogRefreshGuard { state, slug: slug.to_string() })
+}
+
 fn inflight_cap_for(slug: &str) -> usize {
     if slug == "commandcode" { INFLIGHT_CAP_COMMANDCODE } else { INFLIGHT_CAP_DEFAULT }
 }
@@ -219,7 +243,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/usage/events", get(usage_events));
     // Unknown slugs fall through to provider_models' honest 404
     // (proxy_dock_unknown_provider), never the SPA fallback.
-    app.layer(axum::middleware::from_fn(gate_middleware))
+    app.merge(crate::cliproxy::router())
+        .layer(axum::middleware::from_fn(gate_middleware))
         .fallback(spa_fallback)
         .with_state(state)
 }
@@ -266,7 +291,7 @@ fn unauthorized_response() -> Response {
 /// (e.g. a DNS-rebinding page on attacker.example) gets no CORS headers, and
 /// mutating `/api` verbs from such origins are rejected outright.
 fn origin_allowed(origin: &str) -> bool {
-    if origin.starts_with("tauri://localhost") {
+    if origin == "tauri://localhost" || origin.starts_with("tauri://localhost/") {
         return true;
     }
     let hostport = origin.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
@@ -308,26 +333,34 @@ async fn gate_middleware(req: axum::http::Request<Body>, next: Next) -> Response
         let mut resp = Response::new(Body::empty());
         *resp.status_mut() = StatusCode::NO_CONTENT;
         if origin_allowed(&origin) {
-            resp.headers_mut().insert(
-                "access-control-allow-origin",
-                origin.parse().unwrap_or("*".parse().unwrap()),
-            );
+            if let Ok(val) = origin.parse::<axum::http::HeaderValue>() {
+                resp.headers_mut().insert("access-control-allow-origin", val);
+                resp.headers_mut().insert("vary", "Origin".parse().unwrap());
+            }
             resp.headers_mut().insert("access-control-allow-methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS".parse().unwrap());
             resp.headers_mut().insert(
                 "access-control-allow-headers",
-                "Content-Type, Authorization, X-Client-Request-Id".parse().unwrap(),
+                "Content-Type, Authorization, X-Client-Request-Id, X-Management-Key".parse().unwrap(),
             );
             resp.headers_mut().insert("access-control-max-age", "600".parse().unwrap());
-            resp.headers_mut().insert("vary", "Origin".parse().unwrap());
         }
         return resp;
     }
 
     let mutating = matches!(method, Method::POST | Method::PATCH | Method::PUT | Method::DELETE) && path.starts_with("/api/");
+    // Management paths use the CLIProxyAPI auth/error shape (Bearer or
+    // X-Management-Key, `{"error": ...}`), never the gateway envelope.
     // Bearer check runs before the origin gate (which stays as
     // defense-in-depth behind it) but after OPTIONS preflight, which is
     // unauthenticated by design.
-    if bearer_protected(&path) && !bearer_exempt(&path) {
+    if crate::cliproxy::is_management_path(&path) {
+        if let Err(msg) = crate::cliproxy::management_authorized(
+            req.headers(),
+            gateway_key::read_effective().as_deref(),
+        ) {
+            return crate::cliproxy::unauthorized_response(msg);
+        }
+    } else if bearer_protected(&path) && !bearer_exempt(&path) {
         let authorized = gateway_key::bearer_authorized(req.headers(), gateway_key::read_effective().as_deref());
         if !authorized {
             tracing::warn!(path = %path, "rejected gateway call with wrong or missing key");
@@ -350,11 +383,10 @@ async fn gate_middleware(req: axum::http::Request<Body>, next: Next) -> Response
 
     let mut resp = next.run(req).await;
     if origin_allowed(&origin) {
-        resp.headers_mut().insert(
-            "access-control-allow-origin",
-            origin.parse().unwrap_or("*".parse().unwrap()),
-        );
-        resp.headers_mut().insert("vary", "Origin".parse().unwrap());
+        if let Ok(val) = origin.parse::<axum::http::HeaderValue>() {
+            resp.headers_mut().insert("access-control-allow-origin", val);
+            resp.headers_mut().insert("vary", "Origin".parse().unwrap());
+        }
     }
     resp
 }
@@ -364,7 +396,7 @@ async fn gate_middleware(req: axum::http::Request<Body>, next: Next) -> Response
 /// and health paths never fall through here — unknown ones get JSON 404s.
 async fn spa_fallback(State(state): State<AppState>, req: axum::http::Request<Body>) -> Response {
     let path = req.uri().path().to_string();
-    if path == "/api" || path.starts_with("/api/") || path == "/v1" || path.starts_with("/v1/") || path == "/health" {
+    if path == "/api" || path.starts_with("/api/") || path == "/v1" || path.starts_with("/v1/") || path == "/health" || crate::cliproxy::is_management_path(&path) {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": {"message": format!("unknown path '{path}'"), "type": "proxy_dock_unknown_path", "code": 404}})),
@@ -480,25 +512,25 @@ pub async fn serve_on_listener(
         loop {
             interval.tick().await;
             let _ = sqlx::query(
-                "DELETE FROM gateway_events WHERE id NOT IN (SELECT id FROM gateway_events ORDER BY id DESC LIMIT ?) OR created_at <= datetime('now', '-30 days')",
+                "DELETE FROM gateway_events WHERE id <= (SELECT id FROM gateway_events ORDER BY id DESC LIMIT 1 OFFSET ?) OR created_at <= datetime('now', '-30 days')",
             )
             .bind(RETENTION_GATEWAY_EVENTS)
             .execute(&prune_pool)
             .await;
             let _ = sqlx::query(
-                "DELETE FROM usage_events WHERE id NOT IN (SELECT id FROM usage_events ORDER BY id DESC LIMIT ?)",
+                "DELETE FROM usage_events WHERE id <= (SELECT id FROM usage_events ORDER BY id DESC LIMIT 1 OFFSET ?)",
             )
             .bind(RETENTION_USAGE_EVENTS)
             .execute(&prune_pool)
             .await;
             let _ = sqlx::query(
-                "DELETE FROM quota_observations WHERE id NOT IN (SELECT id FROM quota_observations ORDER BY id DESC LIMIT ?)",
+                "DELETE FROM quota_observations WHERE id <= (SELECT id FROM quota_observations ORDER BY id DESC LIMIT 1 OFFSET ?)",
             )
             .bind(RETENTION_QUOTA_OBS)
             .execute(&prune_pool)
             .await;
             let _ = sqlx::query(
-                "DELETE FROM pricing_snapshots WHERE id NOT IN (SELECT id FROM pricing_snapshots ORDER BY id DESC LIMIT ?)",
+                "DELETE FROM pricing_snapshots WHERE id <= (SELECT id FROM pricing_snapshots ORDER BY id DESC LIMIT 1 OFFSET ?)",
             )
             .bind(RETENTION_PRICING)
             .execute(&prune_pool)
@@ -522,10 +554,17 @@ pub async fn serve_on_listener(
                     continue;
                 }
                 let candidates = candidate_accounts(&warm_pool, slug).await;
-                let Some(cand) = candidates.iter().find(|c| secrets::has_local_token(slug, &c.id)) else {
+                let mut cand_id: Option<String> = None;
+                for c in &candidates {
+                    if secrets::has_local_token_async(slug.to_string(), c.id.clone()).await {
+                        cand_id = Some(c.id.clone());
+                        break;
+                    }
+                }
+                let Some(cand_id) = cand_id else {
                     continue;
                 };
-                if catalog::refresh_catalog(&warm_pool, slug, &cand.id).await.is_ok() {
+                if catalog::refresh_catalog(&warm_pool, slug, &cand_id).await.is_ok() {
                     crate::pricing::spawn_sync(&warm_pool);
                 }
             }
@@ -562,9 +601,19 @@ async fn unified_models_handler(State(state): State<AppState>) -> Json<ModelList
         let mut cached = catalog::read_cache(&state.pool, slug).await;
         if cached.0.is_empty() {
             let candidates = candidate_accounts(&state.pool, slug).await;
-            if let Some(cand) = candidates.iter().find(|c| secrets::has_local_token(slug, &c.id)) {
-                if catalog::refresh_catalog(&state.pool, slug, &cand.id).await.is_ok() {
-                    cached = catalog::read_cache(&state.pool, slug).await;
+            let mut cand_id: Option<String> = None;
+            for c in &candidates {
+                if secrets::has_local_token_async(slug.to_string(), c.id.clone()).await {
+                    cand_id = Some(c.id.clone());
+                    break;
+                }
+            }
+            if let Some(cand_id) = cand_id {
+                // Singleflight: a concurrent inline refresh serves cache instead.
+                if let Some(_guard) = claim_catalog_refresh(&state, slug) {
+                    if catalog::refresh_catalog(&state.pool, slug, &cand_id).await.is_ok() {
+                        cached = catalog::read_cache(&state.pool, slug).await;
+                    }
                 }
             }
         }
@@ -608,9 +657,19 @@ async fn provider_models(State(state): State<AppState>, Path(slug): Path<String>
     let mut cached = catalog::read_cache(&state.pool, &slug).await;
     if cached.0.is_empty() {
         let candidates = candidate_accounts(&state.pool, &slug).await;
-        if let Some(cand) = candidates.iter().find(|c| secrets::has_local_token(&slug, &c.id)) {
-            if catalog::refresh_catalog(&state.pool, &slug, &cand.id).await.is_ok() {
-                cached = catalog::read_cache(&state.pool, &slug).await;
+        let mut cand_id: Option<String> = None;
+        for c in &candidates {
+            if secrets::has_local_token_async(slug.clone(), c.id.clone()).await {
+                cand_id = Some(c.id.clone());
+                break;
+            }
+        }
+        if let Some(cand_id) = cand_id {
+            // Singleflight: a concurrent inline refresh serves cache instead.
+            if let Some(_guard) = claim_catalog_refresh(&state, &slug) {
+                if catalog::refresh_catalog(&state.pool, &slug, &cand_id).await.is_ok() {
+                    cached = catalog::read_cache(&state.pool, &slug).await;
+                }
             }
         }
     }
@@ -621,7 +680,13 @@ async fn provider_models(State(state): State<AppState>, Path(slug): Path<String>
         .collect::<Vec<_>>();
     let reason = if data.is_empty() {
         let candidates = candidate_accounts(&state.pool, &slug).await;
-        let has_token = candidates.iter().any(|c| secrets::has_local_token(&slug, &c.id));
+        let mut has_token = false;
+        for c in &candidates {
+            if secrets::has_local_token_async(slug.clone(), c.id.clone()).await {
+                has_token = true;
+                break;
+            }
+        }
         Some(if has_token {
             "No models yet — the live fetch just failed. Try again shortly.".to_string()
         } else {
@@ -1922,6 +1987,29 @@ async fn bridge_stream_response(
         Err(err) => return Attempt::Stop(bridge_error_response(&err)),
         Ok(event) => event,
     };
+    // Drain lifecycle-only preamble frames before committing to 200 SSE.
+    // Upstream opens every stream with `{"type":"start"}` (plus possible
+    // `reasoning-start`/`reasoning-end`), which translate to zero lines —
+    // but the old code stopped peeking there, committed 200, and then met
+    // the request-ingestion validation error (`input[N].arguments`, ~200ms
+    // in, event #2) trapped into emitting it as assistant text. Skipping
+    // content-free frames lets that error take the rollable Next/Stop path
+    // below instead, so the caller retries rather than swallowing
+    // error-as-text into its history. Skipped frames carry no deliverable
+    // content (their translation is empty, with no accumulator effect), so
+    // dropping their bytes is lossless; `finish` is deliberately NOT skipped
+    // so empty turns keep the thought-only guard downstream.
+    let mut first = first;
+    loop {
+        if !matches!(first.event_type.as_str(), "start" | "reasoning-start" | "reasoning-end") {
+            break;
+        }
+        first = match peek_first_event(&mut upstream, &mut buffer).await {
+            Err(err) if err.retryable => return Attempt::Next(Some(to_adapter(err))),
+            Err(err) => return Attempt::Stop(bridge_error_response(&err)),
+            Ok(event) => event,
+        };
+    }
     if let Some(err) = cc::bridge_inline_error(&first) {
         return if err.retryable {
             Attempt::Next(Some(to_adapter(err)))
@@ -2973,7 +3061,13 @@ async fn api_models(State(state): State<AppState>, Query(params): Query<HashMap<
             Some("No Codex models yet — they appear here as you route requests through the gateway.".to_string())
         } else {
             let candidates = candidate_accounts(&state.pool, &provider).await;
-            let has_token = candidates.iter().any(|c| secrets::has_local_token(&provider, &c.id));
+            let mut has_token = false;
+            for c in &candidates {
+                if secrets::has_local_token_async(provider.clone(), c.id.clone()).await {
+                    has_token = true;
+                    break;
+                }
+            }
             Some(if has_token {
                 "No models yet — the provider returned none. Hit Refresh catalog to retry.".to_string()
             } else {
@@ -3662,6 +3756,17 @@ mod tests {
     }
 
     #[test]
+    fn origin_allowed_exact_host_matching() {
+        assert!(origin_allowed("tauri://localhost"));
+        assert!(origin_allowed("tauri://localhost/"));
+        assert!(!origin_allowed("tauri://localhost.evil.com"));
+        assert!(origin_allowed("http://localhost:5173"));
+        assert!(origin_allowed("http://127.0.0.1:11434"));
+        assert!(origin_allowed("http://[::1]:5173"));
+        assert!(!origin_allowed("https://evil.example"));
+    }
+
+    #[test]
     fn chat_request_rejects_missing_model() {
         assert_eq!(extract_model(&serde_json::json!({"messages": []})), None);
         assert_eq!(extract_model(&serde_json::json!({"model": ""})), None);
@@ -3939,6 +4044,107 @@ mod tests {
         // ...while the same path without a key is still 401 outside preflight.
         let (status, _) = gate_error_type(app.clone().oneshot(gate_request("/api/providers", Method::GET, None)).await.expect("resp")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn cliproxy_management_routes_enforce_auth_and_ssrf_guard() {
+        use tower::ServiceExt;
+        let _env = pin_gateway_env(Some("test-gateway-key"));
+        let pool = rolling_test_pool().await;
+        // A real account row so /api-call reaches the SSRF allowlist check
+        // (an unknown auth_index would 404 before the URL is examined).
+        sqlx::query("INSERT INTO accounts (id, provider_slug, label, priority, plan) VALUES ('acct-1', 'chatgpt', 'test', 1, 'Plus')")
+            .execute(&pool)
+            .await
+            .expect("chatgpt seed");
+        let state = AppState { pool, port: 0, dist_dir: None, catalog_refreshing: Default::default(), inflight: Default::default() };
+        let app = router(state);
+
+        // No header -> CLIProxyAPI-shaped 401 (missing), never the gateway envelope.
+        let resp = app
+            .clone()
+            .oneshot(gate_request("/v0/management/auth-files", Method::GET, None))
+            .await
+            .expect("resp");
+        let (status, value) = gate_error_type(resp).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(value, serde_json::json!({"error": "missing management key"}));
+
+        // Wrong X-Management-Key -> 401 (invalid).
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v0/management/auth-files")
+                    .header("x-management-key", "wrong-key")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("resp");
+        let (status, value) = gate_error_type(resp).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(value, serde_json::json!({"error": "invalid management key"}));
+
+        // Valid Bearer key -> 200 with the files array.
+        let resp = app
+            .clone()
+            .oneshot(gate_request("/v0/management/auth-files", Method::GET, Some("test-gateway-key")))
+            .await
+            .expect("resp");
+        let (status, value) = gate_error_type(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(value["files"].is_array(), "files array: {value}");
+
+        // Valid X-Management-Key -> 200 with the files array.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v0/management/auth-files")
+                    .header("x-management-key", "test-gateway-key")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("resp");
+        let (status, value) = gate_error_type(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(value["files"].is_array(), "files array: {value}");
+
+        // SSRF guard: a disallowed loopback target is 403 before any
+        // credential is read or forwarded.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v0/management/api-call")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-gateway-key")
+                    .body(Body::from(
+                        r#"{"auth_index":"chatgpt:acct-1","method":"GET","url":"http://127.0.0.1:1/secret"}"#,
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("resp");
+        let (status, value) = gate_error_type(resp).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(value, serde_json::json!({"error": "disallowed target url"}));
+
+        // Unknown management path -> JSON 404, never index.html.
+        let resp = app
+            .clone()
+            .oneshot(gate_request("/v0/management/nonexistent", Method::GET, Some("test-gateway-key")))
+            .await
+            .expect("resp");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.expect("body");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.to_lowercase().contains("<html"), "must not serve HTML: {text}");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json 404");
+        assert!(value["error"].is_object(), "json 404 envelope: {value}");
     }
 
     #[tokio::test]

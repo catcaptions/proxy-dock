@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { apiGet } from "./api";
 import type { UsageSummary } from "./api";
 import { listLinkedAccounts, refreshQuotaForAccount } from "./auth";
@@ -97,9 +97,11 @@ export function useQuotaRefresh(onDone?: () => void): {
 } {
   const [refreshing, setRefreshing] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const inFlightRef = useRef(false);
   const refresh = useCallback(
     (account: LocalAccountMeta) => {
-      if (refreshing) return;
+      if (inFlightRef.current || refreshing) return;
+      inFlightRef.current = true;
       setError(null);
       setRefreshing(`${account.provider}:${account.accountId}`);
       void refreshQuotaForAccount(account)
@@ -107,7 +109,10 @@ export function useQuotaRefresh(onDone?: () => void): {
         .catch((err: unknown) => {
           setError(err instanceof Error ? err.message : "Quota refresh failed.");
         })
-        .finally(() => setRefreshing(null));
+        .finally(() => {
+          inFlightRef.current = false;
+          setRefreshing(null);
+        });
     },
     [refreshing, onDone],
   );

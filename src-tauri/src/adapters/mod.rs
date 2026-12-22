@@ -130,12 +130,31 @@ pub fn truncate_snippet(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
+static SERVING_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+static CONTROL_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
 /// Long-lived client for serving sends (300s for slow reasoning streams).
 pub fn serving_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    SERVING_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(300))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
+
+/// Long-lived client for control-plane calls (catalog/oauth/quota, 30s).
+pub fn control_client() -> reqwest::Client {
+    CONTROL_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
 }
 
 /// Strip an SSE `data:` prefix; `None` for non-data lines. `[DONE]` passes
