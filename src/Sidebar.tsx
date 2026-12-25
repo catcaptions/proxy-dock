@@ -5,9 +5,10 @@ type Props = {
   route: Route;
   onNavigate: (route: Route) => void;
   updateAvailable?: boolean;
+  onSettingsUpdate?: () => void;
 };
 
-export default function Sidebar({ route, onNavigate, updateAvailable = false }: Props) {
+export default function Sidebar({ route, onNavigate, updateAvailable = false, onSettingsUpdate }: Props) {
   return (
     <nav className="dock-rail" aria-label="Proxy Dock navigation" data-testid="dock-rail">
       <div className="rail-scroll">
@@ -45,7 +46,7 @@ export default function Sidebar({ route, onNavigate, updateAvailable = false }: 
           aria-label="Settings"
           title="Settings"
           aria-current={route.name === "settings" ? "page" : undefined}
-          onClick={() => onNavigate({ name: "settings" })}
+          onClick={() => (updateAvailable && onSettingsUpdate ? onSettingsUpdate() : onNavigate({ name: "settings" }))}
         >
           <img src="icons/settings.svg" alt="" aria-hidden="true" className="tile-icon" />
           {updateAvailable ? <span className="tile-badge" aria-hidden="true" /> : null}

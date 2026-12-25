@@ -40,7 +40,10 @@ export function currentAppVersion(): Promise<string> {
       return getVersion();
     }
     return pkg.version;
-  })();
+  })().catch((err) => {
+    versionPromise = null;
+    throw err;
+  });
   return versionPromise;
 }
 
@@ -56,6 +59,9 @@ export async function fetchLatestRelease(): Promise<LatestRelease> {
   const data = (await response.json()) as GithubRelease;
   if (typeof data.tag_name !== "string" || typeof data.published_at !== "string" || typeof data.html_url !== "string") {
     throw new Error("GitHub returned an incomplete release record.");
+  }
+  if (!isProxyDockReleaseUrl(data.html_url)) {
+    throw new Error("GitHub returned an unexpected release URL.");
   }
   const assets = Array.isArray(data.assets) ? data.assets as GithubAsset[] : [];
   return {
@@ -84,10 +90,16 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
+const REPO_RELEASE_PREFIX = "https://github.com/catcaptions/proxy-dock/";
+
+function isProxyDockReleaseUrl(url: string): boolean {
+  return url.startsWith(REPO_RELEASE_PREFIX);
+}
+
 export function pickAsset(assets: GithubAsset[]): LatestRelease["asset"] {
   const platform = `${navigator.platform} ${navigator.userAgent}`.toLowerCase();
   const named = assets.flatMap((asset) =>
-    typeof asset.name === "string" && typeof asset.browser_download_url === "string" && typeof asset.size === "number"
+    typeof asset.name === "string" && typeof asset.browser_download_url === "string" && typeof asset.size === "number" && isProxyDockReleaseUrl(asset.browser_download_url)
       ? [{ name: asset.name, url: asset.browser_download_url, size: asset.size }]
       : [],
   );

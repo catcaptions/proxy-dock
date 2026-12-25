@@ -1765,6 +1765,13 @@ async fn persist_refreshed_oauth(slug: &str, account_id: &str, old_secret: &str,
     // rotation instead of accumulating in the vault.
     let payload = crate::oauth::refreshed_payload(old_secret, access_token, refresh_token);
     let Some(payload) = payload else { return };
+    // Serialize with delete_account's vault clear: never resurrect a
+    // credential for an account deleted while this request was in flight.
+    let lock = crate::oauth::refresh_lock_for(slug, account_id);
+    let _guard = lock.lock().await;
+    if !secrets::has_local_token_result(slug, account_id).unwrap_or(false) {
+        return;
+    }
     let _ = secrets::store_raw_token(slug, account_id, &payload);
 }
 
@@ -2000,9 +2007,17 @@ async fn bridge_stream_response(
     // dropping their bytes is lossless; `finish` is deliberately NOT skipped
     // so empty turns keep the thought-only guard downstream.
     let mut first = first;
+    // Bound the lifecycle-only preamble: an upstream emitting nothing but
+    // start/reasoning frames must not hold this pre-200 connection open
+    // (each peek resets its own 180s timeout and 1 MiB budget).
+    let mut preamble_frames = 0usize;
     loop {
         if !matches!(first.event_type.as_str(), "start" | "reasoning-start" | "reasoning-end") {
             break;
+        }
+        preamble_frames += 1;
+        if preamble_frames > 64 {
+            return Attempt::Next(Some(to_adapter(cc::BridgeError::retryable("upstream preamble too long", 502))));
         }
         first = match peek_first_event(&mut upstream, &mut buffer).await {
             Err(err) if err.retryable => return Attempt::Next(Some(to_adapter(err))),
@@ -2846,6 +2861,12 @@ async fn delete_account(State(state): State<AppState>, Path((provider, id)): Pat
     if !crate::PROVIDER_SLUGS.contains(&provider.as_str()) {
         return openai_error(StatusCode::NOT_FOUND, format!("unknown provider '{provider}'"), "proxy_dock_unknown_provider");
     }
+    // Hold the per-account refresh lock across the whole deletion (DB
+    // transaction + vault clear) so an in-flight refresh (cliproxy / quota
+    // / catalog / chat persist) cannot recreate the account, its history,
+    // or its credential while deletion is in flight.
+    let del_lock = crate::oauth::refresh_lock_for(&provider, &id);
+    let _del_guard = del_lock.lock().await;
     let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
         Err(err) => return openai_error(StatusCode::BAD_GATEWAY, format!("database unavailable: {err}"), "proxy_dock_db_unavailable"),
@@ -2887,10 +2908,8 @@ async fn delete_account(State(state): State<AppState>, Path((provider, id)): Pat
         return openai_error(StatusCode::BAD_GATEWAY, "database commit failed".to_string(), "proxy_dock_db_unavailable");
     }
     // Keyring last: DB truth first, secret best-effort with explicit error.
-    // Take the per-account refresh lock so an in-flight refresh (cliproxy /
-    // quota / catalog) cannot persist a rotated credential after the clear.
-    let del_lock = crate::oauth::refresh_lock_for(&provider, &id);
-    let _del_guard = del_lock.lock().await;
+    // (The per-account refresh lock is held from before the transaction —
+    // see the top of this handler.)
     let _ = secrets::clear_local_token(provider.clone(), id.clone());
     if secrets::has_local_token(&provider, &id) {
         return openai_error(

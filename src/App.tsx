@@ -45,7 +45,7 @@ export default function App() {
 
   return (
     <div className="shell">
-      <Sidebar route={route} onNavigate={setRoute} updateAvailable={updateInfo !== null} />
+      <Sidebar route={route} onNavigate={setRoute} updateAvailable={updateInfo !== null} onSettingsUpdate={openUpdateSettings} />
       <main className={route.name === "provider" ? "workspace workspace-provider" : "workspace"} aria-live="polite">
         <header className="topbar">
           <span className="destination" data-testid="destination">

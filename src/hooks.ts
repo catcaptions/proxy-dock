@@ -86,8 +86,21 @@ export function useUsageSummary(range: RangeKey, groupBy?: "provider" | "model" 
 }
 
 // Shared across mounts: navigating pages must not start a second quota
-// batch while one is still running.
+// batch while one is still running. When a batch settles, every mounted
+// hook is notified so a page that arrived mid-batch still reloads (and
+// queues a replacement run) instead of waiting for the next tick.
 let quotaInFlight = false;
+const quotaSettledListeners = new Set<() => void>();
+
+function notifyQuotaSettled(): void {
+  for (const listener of [...quotaSettledListeners]) {
+    try {
+      listener();
+    } catch {
+      // one hook's callback must not stop the others
+    }
+  }
+}
 
 /** Refresh provider quotas sequentially without surfacing background failures. */
 export function useAutoQuotaRefresh(accounts: LocalAccountMeta[], onDone?: () => void): void {
@@ -98,9 +111,14 @@ export function useAutoQuotaRefresh(accounts: LocalAccountMeta[], onDone?: () =>
   useEffect(() => {
     let cancelled = false;
     let lastAttempt = 0;
+    let bounced = false;
     const refreshAll = async () => {
-      if (cancelled || document.hidden || quotaInFlight) return;
+      if (cancelled || document.hidden || quotaInFlight) {
+        if (quotaInFlight && !cancelled) bounced = true;
+        return;
+      }
       quotaInFlight = true;
+      bounced = false;
       lastAttempt = Date.now();
       let refreshed = false;
       try {
@@ -116,6 +134,17 @@ export function useAutoQuotaRefresh(accounts: LocalAccountMeta[], onDone?: () =>
       } finally {
         quotaInFlight = false;
         if (!cancelled && refreshed) onDone?.();
+        notifyQuotaSettled();
+      }
+    };
+    const onSettled = () => {
+      if (cancelled) return;
+      if (bounced) {
+        // Mounted while another page's batch was running: the batch may
+        // not have reached this page's accounts — run a replacement batch.
+        void refreshAll();
+      } else {
+        onDone?.();
       }
     };
     const poll = () => {
@@ -128,10 +157,12 @@ export function useAutoQuotaRefresh(accounts: LocalAccountMeta[], onDone?: () =>
       if (!document.hidden && Date.now() - lastAttempt >= QUOTA_POLL_MS) void refreshAll();
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
+    quotaSettledListeners.add(onSettled);
     return () => {
       cancelled = true;
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      quotaSettledListeners.delete(onSettled);
     };
   }, [accountKey, onDone]);
 }

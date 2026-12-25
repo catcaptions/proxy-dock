@@ -2,7 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { apiGet } from "../api";
 import type { UsageGroup } from "../api";
 import { PROVIDERS, PROVIDER_SERIES_COLORS, formatDayShort } from "../data";
-import { USAGE_POLL_MS } from "../hooks";
+import { USAGE_POLL_MS, rangeSince } from "../hooks";
+import type { RangeKey } from "../hooks";
 
 /**
  * Daily estimated cost per provider, rendered like the t3code usage chart.
@@ -191,14 +192,14 @@ type ChartState =
  * stay continuous, and the scale tops out at the largest single
  * provider-day rather than the combined sum.
  */
-export default function DailyCostChart({ since }: { since: string }) {
+export default function DailyCostChart({ range }: { range: RangeKey }) {
   const [value, setValue] = useState<ChartState>({ state: "loading" });
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const plotRef = useRef<HTMLDivElement | null>(null);
   const tooltipRef = useRef<HTMLDivElement | null>(null);
   const hoverPositionRef = useRef<{ x: number; y: number } | null>(null);
 
-  useEffectFetch(setValue, since);
+  useEffectFetch(setValue, range);
 
   const toY = useMemo(() => {
     if (value.state !== "ready") return (_v: number) => VIEW_HEIGHT;
@@ -452,7 +453,7 @@ export default function DailyCostChart({ since }: { since: string }) {
 
 function useEffectFetch(
   setValue: React.Dispatch<React.SetStateAction<ChartState>>,
-  since: string,
+  range: RangeKey,
 ): void {
   useEffect(() => {
     let cancelled = false;
@@ -465,6 +466,7 @@ function useEffectFetch(
       if (cancelled || document.hidden || inFlight) return;
       inFlight = true;
       lastAttempt = Date.now();
+      const since = rangeSince(range);
       const days = dayRange(since);
       const requestController = new AbortController();
       controller = requestController;
@@ -560,6 +562,6 @@ function useEffectFetch(
       document.removeEventListener("visibilitychange", onVisibilityChange);
       controller?.abort();
     };
-  }, [setValue, since]);
+  }, [setValue, range]);
 }
 

@@ -583,7 +583,8 @@ pub fn openai_messages_to_cc(messages: &serde_json::Value) -> (String, Vec<serde
                         let tool_name = func
                             .get("name")
                             .and_then(|v| v.as_str())
-                            .or_else(|| call.get("name").and_then(|v| v.as_str()))
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| call.get("name").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()))
                             .map(str::to_string)
                             .or_else(|| tool_name_by_result_id.get(call_id).cloned())
                             .unwrap_or_else(|| "unknown".to_string());

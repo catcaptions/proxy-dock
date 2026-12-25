@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import type { UsageSummary } from "../api";
 import { displayIdentity, displayPlanFor, fullIdentity } from "../auth";
 import AccountBlock from "../components/AccountBlock";
@@ -41,7 +41,6 @@ export default function Home({ onOpenProvider }: Props) {
   const dayGroups = useUsageSummary(range, "day");
   const providerGroups = useUsageSummary(range, "provider");
   const gateway = useGatewayStatus();
-  const chartSince = useMemo(() => rangeSince(range), [range]);
 
   const linkedByProvider = new Map<string, typeof linked>();
   for (const account of linked) {
@@ -290,7 +289,7 @@ export default function Home({ onOpenProvider }: Props) {
           </section>
             </div>
             <div className="home-lower-right">
-              <DailyCostChart since={chartSince} />
+              <DailyCostChart range={range} />
             </div>
           </div>
         </>

@@ -142,15 +142,15 @@ pub fn ensure() -> Result<String, String> {
     if let Some(key) = read_effective() {
         return Ok(key);
     }
-    vault_set(DEFAULT_KEY)?;
-    // Write-lock + empty-only install so a concurrent cold-cache read (or a
-    // racing ensure) can never overwrite a key a rotation already cached.
-    {
-        let mut cache = key_cache().write().unwrap_or_else(|e| e.into_inner());
-        if cache.is_none() {
-            *cache = Some(DEFAULT_KEY.to_string());
-        }
+    // Serialize with set_override/rotate: re-check under the write lock so
+    // a user write that completed in between is never clobbered by the
+    // install default (vault write included inside the lock).
+    let mut cache = key_cache().write().unwrap_or_else(|e| e.into_inner());
+    if let Some(key) = cache.as_ref() {
+        return Ok(key.clone());
     }
+    vault_set(DEFAULT_KEY)?;
+    *cache = Some(DEFAULT_KEY.to_string());
     Ok(DEFAULT_KEY.to_string())
 }
 
@@ -164,8 +164,11 @@ pub fn set_override(secret: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("key must not be empty".to_string());
     }
+    // Hold the write lock across vault + cache so concurrent writers
+    // (rotate/set_override) cannot leave vault and cache diverged.
+    let mut cache = key_cache().write().unwrap_or_else(|e| e.into_inner());
     vault_set(&trimmed)?;
-    cache_set(Some(trimmed));
+    *cache = Some(trimmed);
     Ok(())
 }
 
@@ -177,8 +180,9 @@ pub fn rotate() -> Result<String, String> {
         return Err(format!("key is set via {ENV_OVERRIDE} — unset it to rotate the stored key"));
     }
     let fresh = generate();
+    let mut cache = key_cache().write().unwrap_or_else(|e| e.into_inner());
     vault_set(&fresh)?;
-    cache_set(Some(fresh.clone()));
+    *cache = Some(fresh.clone());
     Ok(fresh)
 }
 

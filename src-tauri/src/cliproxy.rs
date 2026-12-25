@@ -712,8 +712,10 @@ async fn api_call(State(state): State<AppState>, Json(req): Json<ApiCallRequest>
         // credential is gone (account deleted mid-request) — never fall
         // back to the pre-delete secret, and never refresh+persist it.
         let fresh_secret = match crate::secrets::read_raw_token_async(slug.clone(), account_id.clone()).await {
-            Ok(secret) => secret,
-            Err(_) => return upstream_to_response(first),
+            Ok(secret) if !secret.trim().is_empty() => secret,
+            // Read failed or slot is empty/placeholder (deleted mid-request):
+            // never refresh with the pre-lock credential.
+            _ => return upstream_to_response(first),
         };
         match extract_cred(&slug, &fresh_secret) {
             Some(fresh) if fresh.access_token != cred.access_token => Some(fresh),

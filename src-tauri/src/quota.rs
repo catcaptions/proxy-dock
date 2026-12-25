@@ -405,6 +405,12 @@ async fn codex_quota(
             // stored secret first (the leader may have rotated already).
             let lock = crate::oauth::refresh_lock_for(provider_slug, account_id);
             let _guard = lock.lock().await;
+            // Deleted while this fetch was in flight (delete holds the same
+            // lock around its vault clear): never refresh or persist for a
+            // credential that no longer exists.
+            if !crate::secrets::has_local_token_result(provider_slug, account_id).unwrap_or(false) {
+                return Err("No saved credential found — sign in again.".to_string());
+            }
             let stored_now = crate::secrets::read_raw_token(provider_slug, account_id)
                 .ok()
                 .and_then(|s| serde_json::from_str::<crate::oauth::StoredCredential>(&s).ok());
@@ -728,6 +734,9 @@ async fn antigravity_quota_for(
             // Singleflight around refresh+persist (see codex path).
             let lock = crate::oauth::refresh_lock_for(provider_slug, account_id);
             let _guard = lock.lock().await;
+            if !crate::secrets::has_local_token_result(provider_slug, account_id).unwrap_or(false) {
+                return Err("No saved credential found — sign in again.".to_string());
+            }
             let stored_now = crate::secrets::read_raw_token(provider_slug, account_id)
                 .ok()
                 .and_then(|s| serde_json::from_str::<crate::oauth::StoredCredential>(&s).ok());
@@ -832,6 +841,9 @@ async fn claude_quota_for(
             // Singleflight around refresh+persist (see codex path).
             let lock = crate::oauth::refresh_lock_for(provider_slug, account_id);
             let _guard = lock.lock().await;
+            if !crate::secrets::has_local_token_result(provider_slug, account_id).unwrap_or(false) {
+                return Err("No saved credential found — sign in again.".to_string());
+            }
             let stored_now = crate::secrets::read_raw_token(provider_slug, account_id)
                 .ok()
                 .and_then(|s| serde_json::from_str::<crate::oauth::StoredCredential>(&s).ok());
@@ -1235,10 +1247,14 @@ pub(crate) async fn refresh_and_record(
     account_id: &str,
 ) -> Result<QuotaResult, String> {
     let result = refresh_quota_inner(provider_slug, account_id).await?;
-    // The fetch read its credential at the start; if the account was
-    // deleted while the fetch was in flight, its vault slot is gone —
-    // stop here so we never re-register a removed account.
-    if !crate::secrets::has_local_token(provider_slug, account_id) {
+    // Hold the per-account refresh lock across the token check and the DB
+    // writes below: delete_account takes the same lock for its whole
+    // transaction + vault clear, so neither side can recreate a removed
+    // account. A vault read *error* propagates (not a silent skip); a
+    // genuinely absent slot means the account was deleted mid-fetch.
+    let lock = crate::oauth::refresh_lock_for(provider_slug, account_id);
+    let _guard = lock.lock().await;
+    if !crate::secrets::has_local_token_result(provider_slug, account_id)? {
         return Ok(result);
     }
     // Best-effort routing metadata (never fails the refresh itself).
