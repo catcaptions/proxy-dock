@@ -6,6 +6,11 @@ import type { LocalAccountMeta } from "./auth";
 
 export type RangeKey = "24h" | "7d" | "30d";
 
+// Local aggregates are cheap to refresh; external quota APIs need a longer interval.
+// Both pollers pause in hidden tabs.
+export const USAGE_POLL_MS = 30_000;
+export const QUOTA_POLL_MS = 5 * 60_000;
+
 export function rangeSince(range: RangeKey): string {
   const hours = range === "24h" ? 24 : range === "7d" ? 7 * 24 : 30 * 24;
   return new Date(Date.now() - hours * 3600 * 1000).toISOString();
@@ -13,8 +18,8 @@ export function rangeSince(range: RangeKey): string {
 
 export type UsageState =
   | { state: "loading" }
-  | { state: "empty"; summary: UsageSummary }
-  | { state: "ready"; summary: UsageSummary }
+  | { state: "empty"; summary: UsageSummary; updatedAt?: string }
+  | { state: "ready"; summary: UsageSummary; updatedAt?: string }
   | { state: "error"; message: string };
 
 /**
@@ -23,26 +28,109 @@ export type UsageState =
  */
 export function useUsageSummary(range: RangeKey, groupBy?: "provider" | "model" | "day"): UsageState {
   const [value, setValue] = useState<UsageState>({ state: "loading" });
+  const valueRef = useRef(value);
   useEffect(() => {
-    const controller = new AbortController();
-    setValue({ state: "loading" });
+    let cancelled = false;
+    let inFlight = false;
+    let lastAttempt = 0;
+    let controller: AbortController | null = null;
     const since = encodeURIComponent(rangeSince(range));
     const group = groupBy ? `&group_by=${groupBy}` : "";
-    apiGet<UsageSummary>(`/api/usage/summary?since=${since}${group}`, { signal: controller.signal })
-      .then((summary) => {
-        if (controller.signal.aborted) return;
-        setValue(summary.requests === 0 ? { state: "empty", summary } : { state: "ready", summary });
-      })
-      .catch((err: unknown) => {
-        if (controller.signal.aborted) return;
-        if (err instanceof DOMException && err.name === "AbortError") return;
-        setValue({ state: "error", message: err instanceof Error ? err.message : "Usage unavailable." });
-      });
+    const update = (next: UsageState) => {
+      valueRef.current = next;
+      setValue(next);
+    };
+    update({ state: "loading" });
+
+    const fetchUsage = async () => {
+      if (cancelled || document.hidden || inFlight) return;
+      inFlight = true;
+      lastAttempt = Date.now();
+      controller = new AbortController();
+      try {
+        const summary = await apiGet<UsageSummary>(`/api/usage/summary?since=${since}${group}`, {
+          signal: controller.signal,
+        });
+        if (cancelled || controller.signal.aborted) return;
+        const updatedAt = new Date().toISOString();
+        update(summary.requests === 0 ? { state: "empty", summary, updatedAt } : { state: "ready", summary, updatedAt });
+      } catch (err: unknown) {
+        if (cancelled || controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
+        if (valueRef.current.state !== "ready" && valueRef.current.state !== "empty") {
+          update({ state: "error", message: err instanceof Error ? err.message : "Usage unavailable." });
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+    const poll = () => {
+      if (!document.hidden) void fetchUsage();
+    };
+
+    void fetchUsage();
+    const timer = setInterval(poll, USAGE_POLL_MS);
+    const onVisibilityChange = () => {
+      // Interval ticks fetch unconditionally (in-flight guarded above); the
+      // elapsed check only stops a refetch-on-return double-hit.
+      if (!document.hidden && Date.now() - lastAttempt >= USAGE_POLL_MS) void fetchUsage();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
-      controller.abort();
+      cancelled = true;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      controller?.abort();
     };
   }, [range, groupBy]);
   return value;
+}
+
+/** Refresh provider quotas sequentially without surfacing background failures. */
+export function useAutoQuotaRefresh(accounts: LocalAccountMeta[], onDone?: () => void): void {
+  const accountsRef = useRef(accounts);
+  accountsRef.current = accounts;
+  const accountKey = accounts.map((account) => `${account.provider}:${account.accountId}`).join("|");
+
+  useEffect(() => {
+    let cancelled = false;
+    let inFlight = false;
+    let lastAttempt = 0;
+    const refreshAll = async () => {
+      if (cancelled || document.hidden || inFlight) return;
+      inFlight = true;
+      lastAttempt = Date.now();
+      let refreshed = false;
+      try {
+        for (const account of accountsRef.current) {
+          if (cancelled) break;
+          try {
+            await refreshQuotaForAccount(account);
+            refreshed = true;
+          } catch {
+            // Automatic refreshes keep the last-known quota without error banners.
+          }
+        }
+      } finally {
+        inFlight = false;
+        if (!cancelled && refreshed) onDone?.();
+      }
+    };
+    const poll = () => {
+      if (!document.hidden) void refreshAll();
+    };
+
+    void refreshAll();
+    const timer = setInterval(poll, QUOTA_POLL_MS);
+    const onVisibilityChange = () => {
+      if (!document.hidden && Date.now() - lastAttempt >= QUOTA_POLL_MS) void refreshAll();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [accountKey, onDone]);
 }
 
 /**

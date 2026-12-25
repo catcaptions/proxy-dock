@@ -6,7 +6,7 @@ import DailyCostChart from "../components/DailyCostChart";
 import OfflineBanner from "../components/OfflineBanner";
 import ProviderCostChart from "../components/ProviderCostChart";
 import { PROVIDERS, PROVIDER_SERIES_COLORS, compact, formatDayShort } from "../data";
-import { rangeSince, useGatewayStatus, useLinkedAccounts, useQuotaRefresh, useUsageSummary } from "../hooks";
+import { rangeSince, useAutoQuotaRefresh, useGatewayStatus, useLinkedAccounts, useQuotaRefresh, useUsageSummary } from "../hooks";
 import type { RangeKey } from "../hooks";
 
 type Props = {
@@ -34,6 +34,7 @@ export default function Home({ onOpenProvider }: Props) {
   const [range, setRange] = useState<RangeKey>("7d");
   const [breakdownTab, setBreakdownTab] = useState<"model" | "day">("model");
   const { accounts: linked, reload } = useLinkedAccounts();
+  useAutoQuotaRefresh(linked, reload);
   const { refreshing, error: refreshError, refresh } = useQuotaRefresh(reload);
   const usage = useUsageSummary(range);
   const modelGroups = useUsageSummary(range, "model");
@@ -85,6 +86,11 @@ export default function Home({ onOpenProvider }: Props) {
               </button>
             ))}
             <span className="muted range-window">{rangeWindow(range)}</span>
+            {usage.state === "ready" || usage.state === "empty" ? (
+              <span className="muted range-window">
+                Updated {usage.updatedAt ? new Date(usage.updatedAt).toLocaleTimeString() : "—"}
+              </span>
+            ) : null}
           </div>
 
           <section className="card cost-overview" aria-label="Cost overview">

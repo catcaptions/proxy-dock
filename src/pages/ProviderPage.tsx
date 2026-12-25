@@ -30,7 +30,7 @@ import {
 import type { LocalAccountInfo, LocalAccountMeta, OAuthCredential, OAuthFlowState } from "../auth";
 import { apiDelete, apiGet, apiPatch, apiPost, isGatewayUnreachable, mirrorCredentialToGateway } from "../api";
 import type { ImportedCredential, RoutingAccount } from "../api";
-import { useGatewayStatus } from "../hooks";
+import { useAutoQuotaRefresh, useGatewayStatus } from "../hooks";
 import ModelCatalogSection from "../components/ModelCatalogSection";
 import OfflineBanner from "../components/OfflineBanner";
 import ProviderQuotaList from "../components/ProviderQuotaList";
@@ -124,6 +124,7 @@ export default function ProviderPage({ slug, provider }: Props) {
   useEffect(() => {
     void reloadLinked();
   }, [reloadLinked]);
+  useAutoQuotaRefresh(linkedAccounts, reloadLinked);
 
   // Backend link: every signed-in account must exist in the gateway store
   // (OS keyring + account row) with zero clicks. The gateway is the source
