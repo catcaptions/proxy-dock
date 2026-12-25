@@ -33,10 +33,7 @@ pub const GENERATE_PATH: &str = "/v1internal:generateContent";
 pub const STREAM_PATH: &str = "/v1internal:streamGenerateContent?alt=sse";
 
 pub fn serving_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    super::serving_client()
 }
 
 #[derive(Debug, Clone)]

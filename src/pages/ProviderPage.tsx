@@ -30,7 +30,7 @@ import {
 import type { LocalAccountInfo, LocalAccountMeta, OAuthCredential, OAuthFlowState } from "../auth";
 import { apiDelete, apiGet, apiPatch, apiPost, isGatewayUnreachable, mirrorCredentialToGateway } from "../api";
 import type { ImportedCredential, RoutingAccount } from "../api";
-import { useGatewayStatus } from "../hooks";
+import { useAutoQuotaRefresh, useGatewayStatus } from "../hooks";
 import ModelCatalogSection from "../components/ModelCatalogSection";
 import OfflineBanner from "../components/OfflineBanner";
 import ProviderQuotaList from "../components/ProviderQuotaList";
@@ -42,6 +42,13 @@ export type ProviderPageProvider = Provider;
 type Props = { slug: string; provider?: ProviderPageProvider };
 
 const OAUTH_SLUGS = ["chatgpt", "antigravity", "claude"];
+
+/** Backend DELETE 404 shape (`proxy_dock_unknown_account`): the row is
+ *  already gone server-side (e.g. a roster-only ghost after a database
+ *  wipe), so local removal should proceed instead of erroring. */
+function isUnknownAccountError(err: unknown): boolean {
+  return err instanceof Error && err.message.includes("unknown account");
+}
 
 function metaFromTauriInfo(providerSlug: string, accountId: string, info: LocalAccountInfo): LocalAccountMeta | null {
   if (info.status !== "token-present" || !info.key_suffix) return null;
@@ -117,6 +124,7 @@ export default function ProviderPage({ slug, provider }: Props) {
   useEffect(() => {
     void reloadLinked();
   }, [reloadLinked]);
+  useAutoQuotaRefresh(linkedAccounts, reloadLinked);
 
   // Backend link: every signed-in account must exist in the gateway store
   // (OS keyring + account row) with zero clicks. The gateway is the source
@@ -158,9 +166,10 @@ export default function ProviderPage({ slug, provider }: Props) {
         }
         if (isTauri()) {
           // Desktop stores straight to the keyring via Tauri — nothing local to send.
+          // Retry re-runs this same check, so point at the action that works.
           setBackendLink((prev) => ({
             ...prev,
-            [a.accountId]: { state: "rejected", message: "Not in the backend store — sign in again." },
+            [a.accountId]: { state: "rejected", message: "Not in the backend store — use Sign In above to link it again." },
           }));
           continue;
         }
@@ -300,7 +309,11 @@ export default function ProviderPage({ slug, provider }: Props) {
       try {
         await apiDelete(`/api/accounts/${encodeURIComponent(provider.slug)}/${encodeURIComponent(account.accountId)}`);
       } catch (err: unknown) {
-        if (!isGatewayUnreachable(err)) {
+        // Backend already has no such row (DELETE 404 "unknown account",
+        // e.g. a roster-only ghost after a database wipe): removal is
+        // complete as far as the user is concerned — fall through to local
+        // cleanup instead of stranding the entry behind an error banner.
+        if (!isGatewayUnreachable(err) && !isUnknownAccountError(err)) {
           setError(err instanceof Error ? err.message : "Remove failed.");
           return;
         }

@@ -1,5 +1,6 @@
 pub mod adapters;
 pub mod catalog;
+pub mod cliproxy;
 pub mod db;
 pub mod gateway;
 pub mod gateway_key;

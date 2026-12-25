@@ -19,6 +19,7 @@ use axum::http::HeaderMap;
 use base64::Engine as _;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::sync::{OnceLock, RwLock};
 
 /// OS vault service (same as provider credentials; this key has no legacy).
 const SERVICE: &str = "ai.proxydock";
@@ -75,13 +76,48 @@ pub fn env_override() -> Option<String> {
     None
 }
 
-/// Effective key: env override first, else the vault slot. `None` when
-/// neither holds a key (fresh machine before first `ensure`).
+/// In-memory cache of the vault key so request-path auth does not hit the
+/// OS keyring syscall on every request. Env override always wins (checked
+/// first in `read_effective`); `None` means "not yet loaded from the vault".
+static KEY_CACHE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+fn key_cache() -> &'static RwLock<Option<String>> {
+    KEY_CACHE.get_or_init(|| RwLock::new(None))
+}
+
+#[cfg(test)]
+fn cache_get() -> Option<String> {
+    key_cache().read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn cache_set(value: Option<String>) {
+    *key_cache().write().unwrap_or_else(|e| e.into_inner()) = value;
+}
+
+/// Effective key: env override first, else the vault slot (cached in memory).
+/// `None` when neither holds a key (fresh machine before first `ensure`).
 pub fn read_effective() -> Option<String> {
     if let Some(from_env) = env_override() {
         return Some(from_env);
     }
-    vault_get().ok().filter(|s| !s.trim().is_empty())
+    {
+        let cache = key_cache().read().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = cache.as_ref() {
+            return Some(cached.clone());
+        }
+    }
+    // Cold-cache population and the vault/cache writes in `ensure`,
+    // `set_override`, and `rotate` must serialize: a vault read begun
+    // before a completed rotation must not cache (and resurrect) the
+    // superseded key. The vault read therefore happens under the write
+    // lock, and the cache slot is re-checked once locked.
+    let mut cache = key_cache().write().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = cache.as_ref() {
+        return Some(cached.clone());
+    }
+    let from_vault = vault_get().ok().filter(|s| !s.trim().is_empty())?;
+    *cache = Some(from_vault.clone());
+    Some(from_vault)
 }
 
 /// Install default key (user-directed): every fresh install starts with this
@@ -106,7 +142,15 @@ pub fn ensure() -> Result<String, String> {
     if let Some(key) = read_effective() {
         return Ok(key);
     }
+    // Serialize with set_override/rotate: re-check under the write lock so
+    // a user write that completed in between is never clobbered by the
+    // install default (vault write included inside the lock).
+    let mut cache = key_cache().write().unwrap_or_else(|e| e.into_inner());
+    if let Some(key) = cache.as_ref() {
+        return Ok(key.clone());
+    }
     vault_set(DEFAULT_KEY)?;
+    *cache = Some(DEFAULT_KEY.to_string());
     Ok(DEFAULT_KEY.to_string())
 }
 
@@ -120,7 +164,12 @@ pub fn set_override(secret: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("key must not be empty".to_string());
     }
-    vault_set(&trimmed)
+    // Hold the write lock across vault + cache so concurrent writers
+    // (rotate/set_override) cannot leave vault and cache diverged.
+    let mut cache = key_cache().write().unwrap_or_else(|e| e.into_inner());
+    vault_set(&trimmed)?;
+    *cache = Some(trimmed);
+    Ok(())
 }
 
 /// Rotate: fresh random key into the vault slot. Refused while the env
@@ -131,7 +180,9 @@ pub fn rotate() -> Result<String, String> {
         return Err(format!("key is set via {ENV_OVERRIDE} — unset it to rotate the stored key"));
     }
     let fresh = generate();
+    let mut cache = key_cache().write().unwrap_or_else(|e| e.into_inner());
     vault_set(&fresh)?;
+    *cache = Some(fresh.clone());
     Ok(fresh)
 }
 
@@ -249,6 +300,16 @@ mod tests {
         // Scheme case is protocol syntax, not secret: accept it.
         assert!(bearer_authorized(&header("bearer s3cret"), Some("s3cret")));
         assert!(bearer_authorized(&header("BEARER s3cret"), Some("s3cret")));
+    }
+
+    #[test]
+    fn key_cache_round_trips_and_clears() {
+        cache_set(Some("cached-secret".to_string()));
+        assert_eq!(cache_get().as_deref(), Some("cached-secret"));
+        cache_set(Some("rotated-secret".to_string()));
+        assert_eq!(cache_get().as_deref(), Some("rotated-secret"));
+        cache_set(None);
+        assert_eq!(cache_get(), None);
     }
 
     #[test]

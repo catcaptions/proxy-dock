@@ -137,6 +137,19 @@ pub fn stored_presence(provider_slug: &str, account_id: &str) -> TokenStatus {
     }
 }
 
+/// Presence check that distinguishes a genuinely absent slot from a vault
+/// read failure (`Err`). Deletion/race guards must not treat a transient
+/// keyring error as "account deleted" (or vice versa).
+pub fn has_local_token_result(provider_slug: &str, account_id: &str) -> Result<bool, String> {
+    match platform_get(provider_slug, account_id) {
+        Ok(secret) => Ok(!secret.trim().is_empty()),
+        Err(err) => match adapter_for(provider_slug) {
+            Some(adapter) => Ok(matches!(adapter.local_token_presence(), crate::adapters::TokenPresence::TokenPresent)),
+            None => Err(err),
+        },
+    }
+}
+
 /// Async vault presence check off the hot path: the blocking keyring read
 /// runs in `spawn_blocking` so chat streams never stall the runtime.
 /// Never logs or exposes the secret itself.

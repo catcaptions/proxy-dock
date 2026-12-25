@@ -82,6 +82,98 @@ Fixes (all done 2026-10-03 — wave 1 + auth slice, 129 cargo tests green):
 - [ ] Caller (user action): `delegation.max_concurrent_children: 10 → 1`; optionally pin
   child provider/model to a non-Go route.
 
+## 1d. Follow-up (2026-10-09): `input[N].arguments` persists after the §1b fix
+
+Proven from `gateway_events` + hermes logs (no new code paths needed to see it):
+
+- The §1b fix IS deployed and its primary goal holds: zero caller-side
+  `EmptyStreamError` on `127.0.0.1:11434/commandcode/v1` since 2026-10-03
+  19:46 (dozens/hour before). Dead turns are gone.
+- What remains (19× `truncated|200` with snippet `Missing required
+  parameter: 'input[N].arguments'`, N = 4…40, 2026-10-03 → 2026-10-07) is a
+  different phenomenon: the request passes POST validation, streams content,
+  then the turn is rejected MID-stream. N tracks conversation length, i.e. N
+  indexes the model-generated `function_call` appended after history — the
+  model (server-side, Responses-style validation shared with OpenAI's
+  `input[N]` errors: cf. openai/codex#3509, cc-switch v3.16.4 notes) emitted
+  an argument-less call for a zero/low-schema tool. History replay was
+  already clean (hermes `sanitize_tool_call_arguments` + §1b `arguments`).
+  The CLI survives this via its client-side repair loop
+  (`tool_input_repaired` → "Resend the COMPLETE call"); bridges have no such
+  loop, so the turn degrades to `[upstream error]` content + clean finish
+  instead of dying. Sibling bridges (`commandcode-go-proxy`,
+  `hermes-commandcode-go`, 9router#1670 CLI route) all send input-only parts
+  and have no fix for this; the official CLI bundle itself never sends an
+  `arguments` key, so the extra key is harmless.
+- [x] Hardening (this change, 136 cargo tests green): `parse_args` mirrors
+  the Python `_parse_arguments` exactly — valid-but-non-object JSON strings
+  (`"[]"`, `"null"`, `"123"`) now collapse to `{}` instead of leaking
+  arrays/scalars into `input`; nameless history calls are repaired from the
+  paired result name (else `"unknown"`, same placeholder the CLI uses) rather
+  than dropped, so paired context survives; zero-arg tools declare the
+  explicit `{"type":"object","properties":{},"required":[]}` so models emit
+  `"{}"`. Regression test extended (non-object args, name repair, explicit
+  schema).
+- [x] Peek past lifecycle preamble (review-driven, 136 tests green):
+  `bridge_stream_response` now drains content-free `start` /
+  `reasoning-start` / `reasoning-end` frames before committing to 200 SSE, so
+  an ingestion-validation error arriving as event #2 takes the rollable
+  Next/Stop path instead of being trapped into 200 + error-as-text (which
+  also poisoned the caller's history). `finish` is deliberately not skipped
+  so empty turns keep the thought-only guard.
+
+## 1e. External review (2026-10-09): Antigravity corrects the attribution
+
+Grok was unavailable (3× provider-side failures: usage limit, session-open
+errors on all models). Antigravity (gemini-3.8-flash-medium) reviewed the §1d
+diagnosis and refuted its core claim with DB telemetry the author re-verified:
+
+- CORRECTION: the residual is **history replay failing at request ingestion**,
+  NOT model-generated mid-turn calls. All 19 rows complete in 158–314 ms
+  (`ok` rows average ~2.9 s; no LLM generates in 200 ms), and N is invariant
+  across retries of the same history (24×2, 40×4, 6×2, 4×3, 28×2). The §1d
+  "model-generated" attribution was wrong; the Responses-shaped validation
+  runs at ingestion, with the error arriving as SSE event #2 just after the
+  content-free `start` frame — which is exactly why peeking past lifecycle
+  frames (above) fixes the surfacing.
+- AGREED (3a): the `parse_args` non-object leak is real — Hermes's sanitizer
+  passes all valid JSON including `"null"`/`"[]"` (`agent_runtime_helpers.py`
+  checks `json.loads` without `isinstance(dict)`), and pre-hardening Rust
+  emitted those as `input: null` / `[]`.
+- AGREED (3c): explicit empty schema is sound but only affects future turns.
+- OVERRULED (3b as drop): dropping nameless calls would prune paired results
+  and risk role-alternation breaks — amended to repair-in-place (above).
+- OVERRULED (3d "nothing more proxy-side"): the peek-past-lifecycle change
+  (above) is the highest-value item the author missed.
+- Antigravity overstated two points: empty-string args were never a live hole
+  (both Python and Rust already collapse `""`/whitespace to `{}`), and turns
+  do not "terminate the session" — adjacent `ok` rows prove Hermes starts new
+  turns and recovers. ID-mismatch pruning loses context but never emits
+  invalid wire (out of scope).
+
+## 1f. Ghost accounts after the 2026-10-09 reinstall (user-reported)
+
+The DB wipe removed backend rows while the desktop webview kept its roster,
+so the Command Code page showed a local-only account ("Not in the backend
+store"). Two dead ends, both fixed frontend-only in ProviderPage (rebuilt +
+reinstalled 0.1.0, tsc clean via build):
+
+- Retry re-ran the same link check, which cannot succeed for a desktop
+  account with no backend row — message now names the working action
+  ("use Sign In above to link it again").
+- Remove aborted on the backend DELETE 404 (`unknown account ...`, rolled
+  back server-side) and stranded the entry. DELETE 404 is now treated as
+  already-gone: local traces clear, no error banner. Backend 404 semantics
+  untouched; restored usage rows survive since the 404 path never purges.
+- Correct user path was always the top Sign In (upserts in place, history
+  kept) — Antigravity re-linked exactly this way.
+- [ ] Residual model-generated bad calls cannot be fixed proxy-side
+  mid-stream (200 already committed). If they stay frequent: rebuild +
+  reinstall the desktop app (running exe predates NOTHING relevant now, but
+  re-verify via empty-stream absence), keep the caller knob above, and
+  consider shrinking the tool set / splitting zero-arg MCP tools onto a
+  non-Go route for subagents.
+
 Verification: 3 parallel streaming subagent-shaped requests against
 `/commandcode/v1` on one Go account — every stream must end with finish +
 `[DONE]` or a JSON error, never role-only close. Add a regression test for

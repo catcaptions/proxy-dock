@@ -64,10 +64,7 @@ pub fn anthropic_base() -> String {
 }
 
 pub fn serving_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    super::serving_client()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

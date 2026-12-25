@@ -149,10 +149,7 @@ fn utc_now_text() -> String {
 }
 
 fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    crate::adapters::control_client()
 }
 
 /// Refresh one provider's catalog behind its local-token gate. Returns the

@@ -1,6 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiPatch, apiPost, apiPut, clearCachedGatewayKey, gatewayBase, setPreviewGatewayKey } from "../api";
-import { isTauri, maskKey } from "../auth";
+import { isTauri, maskKey, openExternal } from "../auth";
+import { checkForUpdates, currentAppVersion, getLastUpdateCheck, setStartupUpdateCheckEnabled, startupUpdateCheckEnabled } from "../updates";
+import type { UpdateCheck } from "../updates";
 
 /**
  * Settings: compact cards (Connection, Desktop, Data) with labeled rows and
@@ -13,8 +15,22 @@ import { isTauri, maskKey } from "../auth";
  * actions via the parallel-stream Rust commands), and import applies
  * routing + pricing (accounts need live sign-in; secrets are never imported).
  */
-export default function Settings() {
+type SettingsProps = { focusUpdates?: number };
+
+function formatAssetSize(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export default function Settings({ focusUpdates = 0 }: SettingsProps) {
   const [gatewayUrl, setGatewayUrl] = useState<string | null>(null);
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheck | null>(null);
+  const [currentVersion, setCurrentVersion] = useState<string | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [startupChecks, setStartupChecks] = useState(startupUpdateCheckEnabled());
+  const [lastChecked, setLastChecked] = useState<string | null>(getLastUpdateCheck());
+  const updatesRef = useRef<HTMLDivElement | null>(null);
   const [gatewayLoaded, setGatewayLoaded] = useState(false);
   const [importState, setImportState] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
@@ -25,6 +41,31 @@ export default function Settings() {
       .catch(() => setGatewayUrl(null))
       .finally(() => setGatewayLoaded(true));
   }, []);
+
+  const runUpdateCheck = (force = false) => {
+    setCheckingUpdates(true);
+    setUpdateError(null);
+    void checkForUpdates(force)
+      .then((result) => setUpdateCheck(result))
+      .catch((error: unknown) => setUpdateError(error instanceof Error ? error.message : "Update check failed."))
+      .finally(() => {
+        setLastChecked(getLastUpdateCheck());
+        setCheckingUpdates(false);
+      });
+  };
+
+  useEffect(() => {
+    void currentAppVersion().then(setCurrentVersion).catch(() => setCurrentVersion(null));
+    runUpdateCheck();
+  }, []);
+
+  useEffect(() => {
+    if (focusUpdates === 0) return;
+    updatesRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    updatesRef.current?.classList.add("s-highlight");
+    const timer = window.setTimeout(() => updatesRef.current?.classList.remove("s-highlight"), 1600);
+    return () => window.clearTimeout(timer);
+  }, [focusUpdates]);
 
   const importFile = (file: File | undefined) => {
     if (!file) return;
@@ -83,68 +124,93 @@ export default function Settings() {
   };
 
   return (
-    <div className="page" data-testid="page-settings">
+    <div className="page settings-page" data-testid="page-settings">
       <h1>Settings</h1>
-      <section className="card" aria-label="Connection settings">
+      <section className="s-section" aria-label="App updates">
+        <h2>App updates</h2>
+        <div className="s-group" data-testid="settings-updates" ref={updatesRef}>
+          <div className="s-row">
+            <div className="s-copy">
+              <div className="s-title">{updateCheck?.available ? `Version ${updateCheck.latest.version} available` : currentVersion ? `Proxy Dock v${currentVersion}` : "Preview build"}</div>
+              <p className="s-desc">
+                {checkingUpdates && !updateCheck
+                  ? "Checking the latest release…"
+                  : updateCheck
+                    ? `${updateError ? "Last successful check: " : ""}Current v${updateCheck.current} · Latest v${updateCheck.latest.version} · Published ${new Date(updateCheck.latest.publishedAt).toLocaleDateString()}${updateCheck.latest.asset ? ` · ${formatAssetSize(updateCheck.latest.asset.size)}` : ""}`
+                    : updateError
+                      ? "Could not check for updates."
+                      : "Not checked yet."}
+              </p>
+              {updateError ? <p className="error">{updateError}</p> : null}
+            </div>
+            <div className="s-ctl s-actions">
+              {updateCheck?.available ? (
+                <button className="s-primary" onClick={() => void openExternal(updateCheck.latest.asset?.url ?? updateCheck.latest.releaseUrl).catch((err: unknown) => setUpdateError(err instanceof Error ? err.message : "Could not open the download."))}>Update now</button>
+              ) : updateCheck && !updateError ? <span className="s-status">Up to date</span> : null}
+              {updateCheck ? <button className="ghost-btn" onClick={() => void openExternal(updateCheck.latest.releaseUrl).catch((err: unknown) => setUpdateError(err instanceof Error ? err.message : "Could not open GitHub."))}>View on GitHub</button> : null}
+            </div>
+          </div>
+          <div className="s-row">
+            <div className="s-copy">
+              <div className="s-title">Check for updates on startup</div>
+              <p className="s-desc">Check GitHub once when Proxy Dock starts.</p>
+            </div>
+            <div className="s-ctl">
+              <input className="switch" type="checkbox" checked={startupChecks} onChange={(event) => {
+                setStartupChecks(event.target.checked);
+                setStartupUpdateCheckEnabled(event.target.checked);
+              }} aria-label="Check for updates on startup" />
+            </div>
+          </div>
+          <div className="s-row">
+            <div className="s-copy">
+              <div className="s-title">Last checked</div>
+              <p className="s-desc">{lastChecked ? new Date(lastChecked).toLocaleString() : "Not checked yet"}</p>
+            </div>
+            <div className="s-ctl">
+              <button className="ghost-btn" disabled={checkingUpdates} onClick={() => runUpdateCheck(true)}>
+                {checkingUpdates ? "Checking…" : "Check now"}
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section className="s-section" aria-label="Connection settings">
         <h2>Connection</h2>
-        <div className="settings-row">
-          <label htmlFor="gateway-url">Gateway URL</label>
-          <div className="settings-field">
-            <input
-              id="gateway-url"
-              readOnly
-              value={!gatewayLoaded ? "Detecting…" : (gatewayUrl ?? "unknown — gateway unreachable")}
-              data-testid="gateway-url"
-            />
-            <p className="muted settings-hint">
-              Discovered from the running gateway, never assumed. Falls back to an ephemeral port when 11434 is busy.
-            </p>
+        <div className="s-group">
+          <div className="s-row">
+            <div className="s-copy"><label className="s-title" htmlFor="gateway-url">Gateway URL</label><p className="s-desc">Discovered from the running gateway, never assumed. Falls back to an ephemeral port when 11434 is busy.</p></div>
+            <div className="s-ctl s-stack"><input className="s-mono" id="gateway-url" readOnly value={!gatewayLoaded ? "Detecting…" : (gatewayUrl ?? "unknown — gateway unreachable")} data-testid="gateway-url" /></div>
           </div>
-        </div>
-        <div className="settings-row">
-          <label htmlFor="gateway-key">Proxy Dock key</label>
-          <div className="settings-field">
-            <GatewayKeyField />
+          <div className="s-row">
+            <div className="s-copy"><label className="s-title" htmlFor="gateway-key">Proxy Dock key</label></div>
+            <div className="s-ctl s-stack"><GatewayKeyField /></div>
           </div>
-        </div>
-        <div className="settings-row">
-          <label htmlFor="antigravity-secret">Antigravity secret</label>
-          <div className="settings-field">
-            <AntigravitySecretField />
+          <div className="s-row">
+            <div className="s-copy"><label className="s-title" htmlFor="antigravity-secret">Antigravity secret</label></div>
+            <div className="s-ctl s-stack"><AntigravitySecretField /></div>
           </div>
         </div>
       </section>
       {isTauri() ? <DesktopSettings /> : null}
-      <section className="card" aria-label="Data settings">
+      <section className="s-section" aria-label="Data settings">
         <h2>Data</h2>
-        <div className="settings-row">
-          <label htmlFor="import-routing">Import routing</label>
-          <div className="settings-field">
-            <input
-              id="import-routing"
-              type="file"
-              accept="application/json"
-              data-testid="import-file"
-              onChange={(e) => {
+        <div className="s-group">
+          <div className="s-row">
+            <div className="s-copy"><label className="s-title" htmlFor="import-routing">Import routing</label><p className="s-desc">From an export bundle. Applies routing + pricing — accounts need sign-in.</p></div>
+            <div className="s-ctl s-stack">
+              <input id="import-routing" type="file" accept="application/json" data-testid="import-file" onChange={(e) => {
                 const file = e.target.files?.[0];
                 e.target.value = "";
                 importFile(file);
-              }}
-            />
-            <p className="muted settings-hint">
-              From an export bundle. Applies routing + pricing — accounts need sign-in.
-            </p>
-            {importState ? <p className="muted" data-testid="import-status">{importState}</p> : null}
-            {importError ? <p className="error">{importError}</p> : null}
+              }} />
+              {importState ? <p className="muted" data-testid="import-status">{importState}</p> : null}
+              {importError ? <p className="error">{importError}</p> : null}
+            </div>
           </div>
-        </div>
-        <div className="settings-row">
-          <span id="pricing-data-label">Pricing data</span>
-          <div className="settings-field" aria-labelledby="pricing-data-label">
-            <p className="muted settings-hint settings-hint-first">
-              Fills missing model prices from the Models.dev catalog. Existing prices are never overwritten.
-            </p>
-            <PricingSync />
+          <div className="s-row">
+            <div className="s-copy"><div className="s-title">Pricing data</div><p className="s-desc">Fills missing model prices from the Models.dev catalog. Existing prices are never overwritten.</p></div>
+            <div className="s-ctl s-stack"><PricingSync /></div>
           </div>
         </div>
       </section>
@@ -474,50 +540,26 @@ function DesktopSettings() {
   };
 
   return (
-    <section className="card" aria-label="Desktop settings">
+    <section className="s-section" aria-label="Desktop settings">
       <h2>Desktop</h2>
-      <div className="settings-row">
-        <label htmlFor="close-behavior">When closing</label>
-        <div className="settings-field">
-          <select
-            id="close-behavior"
-            data-testid="close-behavior"
-            value={behavior}
-            disabled={behaviorBusy}
-            onChange={(e) => changeBehavior(e.target.value as CloseBehavior)}
-          >
-            <option value="tray">Minimize to tray</option>
-            <option value="quit">Quit app</option>
-          </select>
-          <p className="muted settings-hint">Close hides to the tray, or quits outright.</p>
+      <div className="s-group">
+        <div className="s-row">
+          <div className="s-copy"><label className="s-title" htmlFor="close-behavior">When closing</label><p className="s-desc">Close hides to the tray, or quits outright.</p></div>
+          <div className="s-ctl"><select id="close-behavior" data-testid="close-behavior" value={behavior} disabled={behaviorBusy} onChange={(e) => changeBehavior(e.target.value as CloseBehavior)}>
+            <option value="tray">Minimize to tray</option><option value="quit">Quit app</option>
+          </select></div>
         </div>
-      </div>
-      <div className="settings-row">
-        <label htmlFor="launch-login">Launch at login</label>
-        <div className="settings-field">
-          <input
-            id="launch-login"
-            type="checkbox"
-            data-testid="launch-login"
-            checked={autostart ?? false}
-            disabled={autostart === null || autostartBusy}
-            onChange={(e) => toggleAutostart(e.target.checked)}
-          />
-          <p className="muted settings-hint">
-            {autostart === null ? "Detecting…" : "Start Proxy Dock when you sign in."}
-          </p>
+        <div className="s-row">
+          <div className="s-copy"><label className="s-title" htmlFor="launch-login">Launch at login</label><p className="s-desc">{autostart === null ? "Detecting…" : "Start Proxy Dock when you sign in."}</p></div>
+          <div className="s-ctl"><input id="launch-login" className="switch" type="checkbox" data-testid="launch-login" checked={autostart ?? false} disabled={autostart === null || autostartBusy} onChange={(e) => toggleAutostart(e.target.checked)} /></div>
         </div>
-      </div>
-      <div className="settings-row">
-        <span id="desktop-actions-label">Window</span>
-        <div className="settings-field" aria-labelledby="desktop-actions-label">
-          <button data-testid="minimize-tray" onClick={() => desktopAction("hide_main_window", "Could not minimize to tray.")}>
-            Minimize to tray
-          </button>
-          <button data-testid="quit-app" onClick={() => desktopAction("quit_app", "Could not quit.")}>
-            Quit Proxy Dock
-          </button>
-          {error ? <p className="error">{error}</p> : null}
+        <div className="s-row">
+          <div className="s-copy"><div className="s-title">Window</div></div>
+          <div className="s-ctl s-actions">
+            <button data-testid="minimize-tray" onClick={() => desktopAction("hide_main_window", "Could not minimize to tray.")}>Minimize to tray</button>
+            <button data-testid="quit-app" onClick={() => desktopAction("quit_app", "Could not quit.")}>Quit Proxy Dock</button>
+            {error ? <p className="error">{error}</p> : null}
+          </div>
         </div>
       </div>
     </section>

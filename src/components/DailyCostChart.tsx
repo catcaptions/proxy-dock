@@ -2,6 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { apiGet } from "../api";
 import type { UsageGroup } from "../api";
 import { PROVIDERS, PROVIDER_SERIES_COLORS, formatDayShort } from "../data";
+import { USAGE_POLL_MS, rangeSince } from "../hooks";
+import type { RangeKey } from "../hooks";
 
 /**
  * Daily estimated cost per provider, rendered like the t3code usage chart.
@@ -190,14 +192,14 @@ type ChartState =
  * stay continuous, and the scale tops out at the largest single
  * provider-day rather than the combined sum.
  */
-export default function DailyCostChart({ since }: { since: string }) {
+export default function DailyCostChart({ range }: { range: RangeKey }) {
   const [value, setValue] = useState<ChartState>({ state: "loading" });
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const plotRef = useRef<HTMLDivElement | null>(null);
   const tooltipRef = useRef<HTMLDivElement | null>(null);
   const hoverPositionRef = useRef<{ x: number; y: number } | null>(null);
 
-  useEffectFetch(setValue, since);
+  useEffectFetch(setValue, range);
 
   const toY = useMemo(() => {
     if (value.state !== "ready") return (_v: number) => VIEW_HEIGHT;
@@ -450,21 +452,31 @@ export default function DailyCostChart({ since }: { since: string }) {
 }
 
 function useEffectFetch(
-  setValue: (next: ChartState) => void,
-  since: string,
+  setValue: React.Dispatch<React.SetStateAction<ChartState>>,
+  range: RangeKey,
 ): void {
   useEffect(() => {
-    const controller = new AbortController();
+    let cancelled = false;
+    let inFlight = false;
+    let hasData = false;
+    let lastAttempt = 0;
+    let controller: AbortController | null = null;
     setValue({ state: "loading" });
-    const days = dayRange(since);
-    void (async () => {
+    const fetchData = async () => {
+      if (cancelled || document.hidden || inFlight) return;
+      inFlight = true;
+      lastAttempt = Date.now();
+      const since = rangeSince(range);
+      const days = dayRange(since);
+      const requestController = new AbortController();
+      controller = requestController;
       try {
         const fetched = await Promise.all(
           PROVIDERS.map(async (p) => {
             const res = await apiGet<{
               groups?: UsageGroup[];
             }>(`/api/usage/summary?provider=${encodeURIComponent(p.slug)}&group_by=day&since=${encodeURIComponent(since)}`, {
-              signal: controller.signal,
+              signal: requestController.signal,
             });
             const byDay = new Map((res.groups ?? []).map((g) => [g.key, g.estimated_cost]));
             // Zero-filled like the reference: inactive days are flat zeros,
@@ -478,7 +490,7 @@ function useEffectFetch(
             };
           }),
         );
-        if (controller.signal.aborted) return;
+        if (cancelled || requestController.signal.aborted) return;
 
         const columns: DayColumn[] = days.map((_, i) => {
           const bands = fetched.map((f) => ({ slug: f.slug, value: f.costs[i] ?? 0 }));
@@ -523,16 +535,33 @@ function useEffectFetch(
 
         // Paint the heavier series first so the lighter one is not buried.
         const ordered = [...built].sort((a, b) => b.total - a.total);
-        if (!controller.signal.aborted) setValue({ state: "ready", series: ordered, days, columns, ticks, max });
+        if (!cancelled && !requestController.signal.aborted) {
+          hasData = true;
+          setValue({ state: "ready", series: ordered, days, columns, ticks, max });
+        }
       } catch (err: unknown) {
-        if (controller.signal.aborted) return;
-        if (err instanceof DOMException && err.name === "AbortError") return;
-        setValue({ state: "error", message: err instanceof Error ? err.message : "Cost history unavailable." });
+        if (cancelled || requestController.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
+        if (!hasData) setValue({ state: "error", message: err instanceof Error ? err.message : "Cost history unavailable." });
+      } finally {
+        inFlight = false;
       }
-    })();
-    return () => {
-      controller.abort();
     };
-  }, [setValue, since]);
+    const poll = () => {
+      if (!document.hidden) void fetchData();
+    };
+
+    void fetchData();
+    const timer = setInterval(poll, USAGE_POLL_MS);
+    const onVisibilityChange = () => {
+      if (!document.hidden && Date.now() - lastAttempt >= USAGE_POLL_MS) void fetchData();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      controller?.abort();
+    };
+  }, [setValue, range]);
 }
 
