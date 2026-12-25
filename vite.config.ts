@@ -1,6 +1,6 @@
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
-import { proxyDockDevOAuth } from "./dev-oauth";
+import { proxyDockDevOAuth } from "./dev-oauth.ts";
 
 export default defineConfig({
   build: { target: "es2021" },
