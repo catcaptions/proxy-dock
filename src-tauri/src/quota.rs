@@ -1235,6 +1235,12 @@ pub(crate) async fn refresh_and_record(
     account_id: &str,
 ) -> Result<QuotaResult, String> {
     let result = refresh_quota_inner(provider_slug, account_id).await?;
+    // The fetch read its credential at the start; if the account was
+    // deleted while the fetch was in flight, its vault slot is gone —
+    // stop here so we never re-register a removed account.
+    if !crate::secrets::has_local_token(provider_slug, account_id) {
+        return Ok(result);
+    }
     // Best-effort routing metadata (never fails the refresh itself).
     let _ = crate::db::register_account(pool, provider_slug, account_id, account_id, result.plan.as_deref()).await;
     // A successful quota fetch validates the account for routing (see the

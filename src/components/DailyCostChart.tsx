@@ -461,11 +461,11 @@ function useEffectFetch(
     let lastAttempt = 0;
     let controller: AbortController | null = null;
     setValue({ state: "loading" });
-    const days = dayRange(since);
     const fetchData = async () => {
       if (cancelled || document.hidden || inFlight) return;
       inFlight = true;
       lastAttempt = Date.now();
+      const days = dayRange(since);
       const requestController = new AbortController();
       controller = requestController;
       try {

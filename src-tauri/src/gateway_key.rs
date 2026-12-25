@@ -85,6 +85,7 @@ fn key_cache() -> &'static RwLock<Option<String>> {
     KEY_CACHE.get_or_init(|| RwLock::new(None))
 }
 
+#[cfg(test)]
 fn cache_get() -> Option<String> {
     key_cache().read().unwrap_or_else(|e| e.into_inner()).clone()
 }
@@ -99,11 +100,23 @@ pub fn read_effective() -> Option<String> {
     if let Some(from_env) = env_override() {
         return Some(from_env);
     }
-    if let Some(cached) = cache_get() {
-        return Some(cached);
+    {
+        let cache = key_cache().read().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = cache.as_ref() {
+            return Some(cached.clone());
+        }
+    }
+    // Cold-cache population and the vault/cache writes in `ensure`,
+    // `set_override`, and `rotate` must serialize: a vault read begun
+    // before a completed rotation must not cache (and resurrect) the
+    // superseded key. The vault read therefore happens under the write
+    // lock, and the cache slot is re-checked once locked.
+    let mut cache = key_cache().write().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = cache.as_ref() {
+        return Some(cached.clone());
     }
     let from_vault = vault_get().ok().filter(|s| !s.trim().is_empty())?;
-    cache_set(Some(from_vault.clone()));
+    *cache = Some(from_vault.clone());
     Some(from_vault)
 }
 
@@ -130,7 +143,14 @@ pub fn ensure() -> Result<String, String> {
         return Ok(key);
     }
     vault_set(DEFAULT_KEY)?;
-    cache_set(Some(DEFAULT_KEY.to_string()));
+    // Write-lock + empty-only install so a concurrent cold-cache read (or a
+    // racing ensure) can never overwrite a key a rotation already cached.
+    {
+        let mut cache = key_cache().write().unwrap_or_else(|e| e.into_inner());
+        if cache.is_none() {
+            *cache = Some(DEFAULT_KEY.to_string());
+        }
+    }
     Ok(DEFAULT_KEY.to_string())
 }
 

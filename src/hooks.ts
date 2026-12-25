@@ -34,7 +34,6 @@ export function useUsageSummary(range: RangeKey, groupBy?: "provider" | "model" 
     let inFlight = false;
     let lastAttempt = 0;
     let controller: AbortController | null = null;
-    const since = encodeURIComponent(rangeSince(range));
     const group = groupBy ? `&group_by=${groupBy}` : "";
     const update = (next: UsageState) => {
       valueRef.current = next;
@@ -48,6 +47,7 @@ export function useUsageSummary(range: RangeKey, groupBy?: "provider" | "model" 
       lastAttempt = Date.now();
       controller = new AbortController();
       try {
+        const since = encodeURIComponent(rangeSince(range));
         const summary = await apiGet<UsageSummary>(`/api/usage/summary?since=${since}${group}`, {
           signal: controller.signal,
         });
@@ -85,6 +85,10 @@ export function useUsageSummary(range: RangeKey, groupBy?: "provider" | "model" 
   return value;
 }
 
+// Shared across mounts: navigating pages must not start a second quota
+// batch while one is still running.
+let quotaInFlight = false;
+
 /** Refresh provider quotas sequentially without surfacing background failures. */
 export function useAutoQuotaRefresh(accounts: LocalAccountMeta[], onDone?: () => void): void {
   const accountsRef = useRef(accounts);
@@ -93,16 +97,15 @@ export function useAutoQuotaRefresh(accounts: LocalAccountMeta[], onDone?: () =>
 
   useEffect(() => {
     let cancelled = false;
-    let inFlight = false;
     let lastAttempt = 0;
     const refreshAll = async () => {
-      if (cancelled || document.hidden || inFlight) return;
-      inFlight = true;
+      if (cancelled || document.hidden || quotaInFlight) return;
+      quotaInFlight = true;
       lastAttempt = Date.now();
       let refreshed = false;
       try {
         for (const account of accountsRef.current) {
-          if (cancelled) break;
+          if (cancelled || document.hidden) break;
           try {
             await refreshQuotaForAccount(account);
             refreshed = true;
@@ -111,7 +114,7 @@ export function useAutoQuotaRefresh(accounts: LocalAccountMeta[], onDone?: () =>
           }
         }
       } finally {
-        inFlight = false;
+        quotaInFlight = false;
         if (!cancelled && refreshed) onDone?.();
       }
     };

@@ -133,17 +133,21 @@ export default function Settings({ focusUpdates = 0 }: SettingsProps) {
             <div className="s-copy">
               <div className="s-title">{updateCheck?.available ? `Version ${updateCheck.latest.version} available` : currentVersion ? `Proxy Dock v${currentVersion}` : "Preview build"}</div>
               <p className="s-desc">
-                {updateCheck
-                  ? `Current v${updateCheck.current} · Latest v${updateCheck.latest.version} · Published ${new Date(updateCheck.latest.publishedAt).toLocaleDateString()}${updateCheck.latest.asset ? ` · ${formatAssetSize(updateCheck.latest.asset.size)}` : ""}`
-                  : "Checking the latest release…"}
+                {checkingUpdates && !updateCheck
+                  ? "Checking the latest release…"
+                  : updateCheck
+                    ? `${updateError ? "Last successful check: " : ""}Current v${updateCheck.current} · Latest v${updateCheck.latest.version} · Published ${new Date(updateCheck.latest.publishedAt).toLocaleDateString()}${updateCheck.latest.asset ? ` · ${formatAssetSize(updateCheck.latest.asset.size)}` : ""}`
+                    : updateError
+                      ? "Could not check for updates."
+                      : "Not checked yet."}
               </p>
               {updateError ? <p className="error">{updateError}</p> : null}
             </div>
             <div className="s-ctl s-actions">
               {updateCheck?.available ? (
-                <button className="s-primary" onClick={() => void openExternal(updateCheck.latest.asset?.url ?? updateCheck.latest.releaseUrl)}>Update now</button>
-              ) : updateCheck ? <span className="s-status">Up to date</span> : null}
-              {updateCheck ? <button className="ghost-btn" onClick={() => void openExternal(updateCheck.latest.releaseUrl)}>View on GitHub</button> : null}
+                <button className="s-primary" onClick={() => void openExternal(updateCheck.latest.asset?.url ?? updateCheck.latest.releaseUrl).catch((err: unknown) => setUpdateError(err instanceof Error ? err.message : "Could not open the download."))}>Update now</button>
+              ) : updateCheck && !updateError ? <span className="s-status">Up to date</span> : null}
+              {updateCheck ? <button className="ghost-btn" onClick={() => void openExternal(updateCheck.latest.releaseUrl).catch((err: unknown) => setUpdateError(err instanceof Error ? err.message : "Could not open GitHub."))}>View on GitHub</button> : null}
             </div>
           </div>
           <div className="s-row">
@@ -175,15 +179,15 @@ export default function Settings({ focusUpdates = 0 }: SettingsProps) {
         <h2>Connection</h2>
         <div className="s-group">
           <div className="s-row">
-            <div className="s-copy"><div className="s-title">Gateway URL</div><p className="s-desc">Discovered from the running gateway, never assumed. Falls back to an ephemeral port when 11434 is busy.</p></div>
+            <div className="s-copy"><label className="s-title" htmlFor="gateway-url">Gateway URL</label><p className="s-desc">Discovered from the running gateway, never assumed. Falls back to an ephemeral port when 11434 is busy.</p></div>
             <div className="s-ctl s-stack"><input className="s-mono" id="gateway-url" readOnly value={!gatewayLoaded ? "Detecting…" : (gatewayUrl ?? "unknown — gateway unreachable")} data-testid="gateway-url" /></div>
           </div>
           <div className="s-row">
-            <div className="s-copy"><div className="s-title">Proxy Dock key</div></div>
+            <div className="s-copy"><label className="s-title" htmlFor="gateway-key">Proxy Dock key</label></div>
             <div className="s-ctl s-stack"><GatewayKeyField /></div>
           </div>
           <div className="s-row">
-            <div className="s-copy"><div className="s-title">Antigravity secret</div></div>
+            <div className="s-copy"><label className="s-title" htmlFor="antigravity-secret">Antigravity secret</label></div>
             <div className="s-ctl s-stack"><AntigravitySecretField /></div>
           </div>
         </div>
@@ -193,7 +197,7 @@ export default function Settings({ focusUpdates = 0 }: SettingsProps) {
         <h2>Data</h2>
         <div className="s-group">
           <div className="s-row">
-            <div className="s-copy"><div className="s-title">Import routing</div><p className="s-desc">From an export bundle. Applies routing + pricing — accounts need sign-in.</p></div>
+            <div className="s-copy"><label className="s-title" htmlFor="import-routing">Import routing</label><p className="s-desc">From an export bundle. Applies routing + pricing — accounts need sign-in.</p></div>
             <div className="s-ctl s-stack">
               <input id="import-routing" type="file" accept="application/json" data-testid="import-file" onChange={(e) => {
                 const file = e.target.files?.[0];
@@ -540,13 +544,13 @@ function DesktopSettings() {
       <h2>Desktop</h2>
       <div className="s-group">
         <div className="s-row">
-          <div className="s-copy"><div className="s-title">When closing</div><p className="s-desc">Close hides to the tray, or quits outright.</p></div>
+          <div className="s-copy"><label className="s-title" htmlFor="close-behavior">When closing</label><p className="s-desc">Close hides to the tray, or quits outright.</p></div>
           <div className="s-ctl"><select id="close-behavior" data-testid="close-behavior" value={behavior} disabled={behaviorBusy} onChange={(e) => changeBehavior(e.target.value as CloseBehavior)}>
             <option value="tray">Minimize to tray</option><option value="quit">Quit app</option>
           </select></div>
         </div>
         <div className="s-row">
-          <div className="s-copy"><div className="s-title">Launch at login</div><p className="s-desc">{autostart === null ? "Detecting…" : "Start Proxy Dock when you sign in."}</p></div>
+          <div className="s-copy"><label className="s-title" htmlFor="launch-login">Launch at login</label><p className="s-desc">{autostart === null ? "Detecting…" : "Start Proxy Dock when you sign in."}</p></div>
           <div className="s-ctl"><input id="launch-login" className="switch" type="checkbox" data-testid="launch-login" checked={autostart ?? false} disabled={autostart === null || autostartBusy} onChange={(e) => toggleAutostart(e.target.checked)} /></div>
         </div>
         <div className="s-row">

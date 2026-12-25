@@ -2073,15 +2073,9 @@ async fn bridge_stream_response(
             if tx.is_closed() {
                 return;
             }
-            let chunk = match upstream.chunk().await {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) => break,
-                Err(err) => {
-                    err_snippet = Some(redact_snippet(&format!("stream read failed: {err}")));
-                    break;
-                }
-            };
-            buffer.extend_from_slice(&chunk);
+            // Process complete lines already buffered (left by the peek)
+            // BEFORE reading another chunk, so an immediate EOF cannot
+            // drop them.
             while let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
                 let line: Vec<u8> = buffer.drain(..=pos).collect();
                 let text = String::from_utf8_lossy(&line);
@@ -2121,6 +2115,15 @@ async fn bridge_stream_response(
                     }
                 }
             }
+            let chunk = match upstream.chunk().await {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => break,
+                Err(err) => {
+                    err_snippet = Some(redact_snippet(&format!("stream read failed: {err}")));
+                    break;
+                }
+            };
+            buffer.extend_from_slice(&chunk);
         }
         // Thought-only guard: never close 200-empty.
         if acc.is_empty_content() {
@@ -2884,6 +2887,10 @@ async fn delete_account(State(state): State<AppState>, Path((provider, id)): Pat
         return openai_error(StatusCode::BAD_GATEWAY, "database commit failed".to_string(), "proxy_dock_db_unavailable");
     }
     // Keyring last: DB truth first, secret best-effort with explicit error.
+    // Take the per-account refresh lock so an in-flight refresh (cliproxy /
+    // quota / catalog) cannot persist a rotated credential after the clear.
+    let del_lock = crate::oauth::refresh_lock_for(&provider, &id);
+    let _del_guard = del_lock.lock().await;
     let _ = secrets::clear_local_token(provider.clone(), id.clone());
     if secrets::has_local_token(&provider, &id) {
         return openai_error(

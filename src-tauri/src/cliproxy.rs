@@ -708,10 +708,13 @@ async fn api_call(State(state): State<AppState>, Json(req): Json<ApiCallRequest>
         let _guard = lock.lock().await;
         // Re-read inside the lock: a concurrent request may already have
         // rotated the token (singleflight leader), in which case we just
-        // retry with the fresh credential.
-        let fresh_secret = crate::secrets::read_raw_token_async(slug.clone(), account_id.clone())
-            .await
-            .unwrap_or_else(|_| secret.clone());
+        // retry with the fresh credential. A failed read means the
+        // credential is gone (account deleted mid-request) — never fall
+        // back to the pre-delete secret, and never refresh+persist it.
+        let fresh_secret = match crate::secrets::read_raw_token_async(slug.clone(), account_id.clone()).await {
+            Ok(secret) => secret,
+            Err(_) => return upstream_to_response(first),
+        };
         match extract_cred(&slug, &fresh_secret) {
             Some(fresh) if fresh.access_token != cred.access_token => Some(fresh),
             fresh_cred => {
